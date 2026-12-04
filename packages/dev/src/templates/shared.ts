@@ -1,6 +1,9 @@
 import type { CompilerOptions } from "typescript";
+import {
+    stripBaseUrlFromCompilerOptions,
+    toTsconfigRelativePath,
+} from "@cobalt27/generate/src/tsconfig-paths";
 import type { ProjectConfigInitialized } from "./index";
-import path from "path";
 
 // Shared Cobalt dependencies
 export const COBALT_DEPENDENCIES = {
@@ -34,11 +37,12 @@ export const generateBaseTsConfig = (config: ProjectConfigInitialized) => ({
         allowJs: true,
         skipLibCheck: true,
         forceConsistentCasingInFileNames: true,
-        baseUrl: ".",
         paths: {
             sdk: ["./.cobalt/sdk.ts"],
             $$types: ["./.cobalt/$$types"],
-            $$ctx: [`${config.srcBaseDir}/server/ctx.ts`],
+            $$ctx: [
+                toTsconfigRelativePath(`${config.srcBaseDir}/server/ctx.ts`),
+            ],
         },
         noEmit: true,
         strict: true,
@@ -58,9 +62,9 @@ export const adjustTsConfigForCobalt = (
     },
 ) => {
     const baseConfig = generateBaseTsConfig(config);
-
-    const baseUrl = tsConfig.compilerOptions?.baseUrl || ".";
-    const rootFromBaseUrl = path.relative(baseUrl, ".") || ".";
+    const compilerOptions = stripBaseUrlFromCompilerOptions({
+        ...tsConfig.compilerOptions,
+    });
 
     return {
         ...tsConfig,
@@ -68,24 +72,17 @@ export const adjustTsConfigForCobalt = (
             new Set([...(tsConfig.include || []), ...baseConfig.include]),
         ),
         exclude: tsConfig.exclude || [],
-        // exclude: Array.from(
-        //     new Set([...(tsConfig.exclude || []), ...baseConfig.exclude]),
-        // ),
         compilerOptions: {
-            ...tsConfig.compilerOptions,
+            ...compilerOptions,
             types: Array.from(
                 new Set([
                     ...baseConfig.compilerOptions.types,
-                    ...(tsConfig.compilerOptions.types || []),
+                    ...(compilerOptions.types || []),
                 ]),
             ),
-            baseUrl,
             paths: {
-                sdk: [`${rootFromBaseUrl}/.cobalt/sdk.ts`],
-                $$types: [`${rootFromBaseUrl}/.cobalt/$$types`],
-                $$ctx: [
-                    `${rootFromBaseUrl}/${config.srcBaseDir}/server/ctx.ts`,
-                ],
+                ...(compilerOptions.paths ?? {}),
+                ...baseConfig.compilerOptions.paths,
             },
             strict: true,
             noImplicitThis: false,

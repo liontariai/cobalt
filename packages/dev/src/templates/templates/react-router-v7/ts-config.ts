@@ -24,7 +24,6 @@ export const generateTsConfig = (config: ProjectConfigInitialized) => {
             moduleResolution: "bundler" as unknown as ModuleResolutionKind,
             jsx: "react-jsx" as unknown as JsxEmit,
             rootDirs: [".", "./.react-router/types"],
-            baseUrl: ".",
             paths: {
                 "~/*": ["./app/*"],
             },

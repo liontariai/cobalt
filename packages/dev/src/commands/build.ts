@@ -12,6 +12,7 @@ import path from "path";
 import fs from "fs";
 
 import JSONC from "comment-json";
+import { stripBaseUrlFromCompilerOptions } from "@cobalt27/generate/src/tsconfig-paths";
 
 // @ts-ignore
 import server_code_as_string from "../server.ts" with { type: "text" };
@@ -136,6 +137,9 @@ export const buildCommand = (program: Command) => {
                     "utf8",
                 ),
             ) as any;
+            if (tsconfig.compilerOptions) {
+                stripBaseUrlFromCompilerOptions(tsconfig.compilerOptions);
+            }
 
             if (usesCobaltAuth) {
                 serverCodePatched = serverCodePatched

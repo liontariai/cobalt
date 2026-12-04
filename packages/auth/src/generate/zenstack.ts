@@ -179,9 +179,9 @@ export const makeIdentityManagementPlatform = async ({
 
                 "paths": {
                     "*": ["./*"],
-                    "@/*": ["server/*"],
-                    "$$ctx": ["server/ctx.ts"],
-                    "$$types": ["server/$$types/index.ts"]
+                    "@/*": ["./server/*"],
+                    "$$ctx": ["./server/ctx.ts"],
+                    "$$types": ["./server/$$types/index.ts"]
                 }
             }
         }`,

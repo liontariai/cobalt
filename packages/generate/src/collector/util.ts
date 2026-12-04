@@ -1,6 +1,7 @@
 import * as ts from "typescript";
 import fs from "fs";
 import path from "path";
+import { normalizeTsconfigPaths } from "../tsconfig-paths";
 export const FILENAME = "__ts-type-test-inline-e1d70ff1__";
 export const FILENAME_RE = new RegExp(FILENAME);
 
@@ -33,16 +34,20 @@ export const getOptions = (
         throw new Error(message);
     }
 
-    let baseUrl = config.compilerOptions.baseUrl ?? (config.compilerOptions.paths?.["*"]?.[0] ?? ".");
-    if (baseUrl === "./*") {
-        baseUrl = ".";
-    }
+    const configDir = path.dirname(maybeFile);
+    // Fold a legacy baseUrl into the mappings, then anchor the compiler API at
+    // the tsconfig directory. TypeScript 5.7 still resolves `paths` from baseUrl.
+    const declaredBaseUrl = config.compilerOptions.baseUrl ?? ".";
+    const paths = config.compilerOptions.paths
+        ? normalizeTsconfigPaths(config.compilerOptions.paths, declaredBaseUrl)
+        : undefined;
 
     return {
         ...config,
         compilerOptions: {
             ...config.compilerOptions,
-            baseUrl: path.resolve(path.dirname(maybeFile), baseUrl),
+            ...(paths ? { paths } : {}),
+            baseUrl: path.resolve(configDir),
             // needed for correctly detecting null | undefined in types
             strict: true,
             // we are using 'this' for cobalt runtime helper functions and dont want to define it, so let's mute the ts error

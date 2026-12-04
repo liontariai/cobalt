@@ -96,7 +96,6 @@ const generateTsConfig = () => ({
         allowJs: true,
         skipLibCheck: true,
         forceConsistentCasingInFileNames: true,
-        baseUrl: ".",
         paths: {
             sdk: ["./.cobalt/sdk.ts"],
             $$types: ["./.cobalt/$$types"],
