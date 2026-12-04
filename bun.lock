@@ -53,14 +53,14 @@
     },
     "packages/auth": {
       "name": "@cobalt27/auth",
-      "version": "0.5.27",
+      "version": "0.5.28",
       "dependencies": {
         "@aws-sdk/client-sesv2": "^3.758.0",
         "@cobalt27/runtime": "workspace:*",
         "@electric-sql/pglite": "^0.3.7",
         "@openauthjs/openauth": "^0.4.3",
         "@prisma/client": "~6.13.0",
-        "@samarium.sdk/make": "0.30.3",
+        "@samarium.sdk/make": "0.31.0",
         "@zenstackhq/runtime": "~2.18.0",
         "@zenstackhq/sdk": "~2.18.0",
         "cookie": "^1.0.2",
@@ -75,7 +75,7 @@
       },
       "devDependencies": {
         "@cobalt27/dev": "workspace:*",
-        "@samarium.sdk/new": "0.30.3",
+        "@samarium.sdk/new": "0.31.0",
         "@types/aws-lambda": "8.10.147",
         "@types/bun": "latest",
         "@types/node": "latest",
@@ -87,7 +87,7 @@
     },
     "packages/dev": {
       "name": "@cobalt27/dev",
-      "version": "0.5.27",
+      "version": "0.5.28",
       "bin": {
         "cobalt": "dist/esm/index.js",
       },
@@ -95,7 +95,7 @@
         "@cobalt27/generate": "workspace:*",
         "@cobalt27/runtime": "workspace:*",
         "@graphql-tools/schema": "^10.0.14",
-        "@samarium.sdk/make": "0.30.3",
+        "@samarium.sdk/make": "0.31.0",
         "commander": "^12.1.0",
         "comment-json": "^4.2.5",
         "graphql": "^16.8.1",
@@ -114,7 +114,7 @@
     },
     "packages/generate": {
       "name": "@cobalt27/generate",
-      "version": "0.5.27",
+      "version": "0.5.28",
       "dependencies": {
         "@ast-grep/napi": "^0.40.4",
         "@cobalt27/runtime": "workspace:*",
@@ -129,7 +129,7 @@
     },
     "packages/runtime": {
       "name": "@cobalt27/runtime",
-      "version": "0.5.27",
+      "version": "0.5.28",
       "devDependencies": {
         "@types/bun": "latest",
         "prettier": "latest",
@@ -512,9 +512,9 @@
 
     "@rollup/rollup-win32-x64-msvc": ["@rollup/rollup-win32-x64-msvc@4.65.1", "", { "os": "win32", "cpu": "x64" }, "sha512-+Y1Sd49cSDq60UOl8/U2HI0ebUvnSl/hDhMHQn+ouw17yb8fYwMWIazzJ4JFpSkjPE7sj5NTNSX9IoyEqcFfyQ=="],
 
-    "@samarium.sdk/make": ["@samarium.sdk/make@0.30.3", "", { "dependencies": { "graphql-request": "^7.1.0", "openapi-typescript": "^7.4.1" }, "peerDependencies": { "graphql": "^16.9.0", "typescript": "^5.0.0" } }, "sha512-gPye1WmNKVXrirO2Oflju6LWhr8YKsO46wolM7inaKmDzIFDrp9Gm6gUV2AiK4tDQXQ4Mlw9uJ9+nR94bjDM+A=="],
+    "@samarium.sdk/make": ["@samarium.sdk/make@0.31.0", "", { "dependencies": { "graphql-request": "^7.1.0", "openapi-typescript": "^7.4.1" }, "peerDependencies": { "graphql": "^16.9.0", "typescript": "^5.0.0" } }, "sha512-zgO2n+AtRhWxf61vJmHOkfcQR8Q11tiRCGNRFOkYepnHKOFFB+VpY9NhUBQMBCmGLXC269uANy7ES907e+zL3w=="],
 
-    "@samarium.sdk/new": ["@samarium.sdk/new@0.30.3", "", { "dependencies": { "@inquirer/prompts": "^5.0.5", "commander": "^11.1.0", "detect-indent": "^7.0.1", "prettier": "^3.2.5", "yaml": "^2.6.0" }, "peerDependencies": { "typescript": "^5.0.0" }, "bin": { "samarium": "bin/samarium" } }, "sha512-FKfKDVNgxHPXSERZjCQ7FQcaLSDPjKDh2IG1IG/ZTnJOesFHefWgeM58uEjj+Bv7q3mPi5qLlbauoUpfMLQFTQ=="],
+    "@samarium.sdk/new": ["@samarium.sdk/new@0.31.0", "", { "dependencies": { "@inquirer/prompts": "^5.0.5", "commander": "^11.1.0", "detect-indent": "^7.0.1", "prettier": "^3.2.5", "yaml": "^2.6.0" }, "peerDependencies": { "typescript": "^5.0.0" }, "bin": { "samarium": "bin/samarium" } }, "sha512-X8aM3Iz/k3jQhE+253yVGSprajxMkL9Bh2y2sf8kfsGtEAyGpN9AQuJX8wTFso7YQ9EgWUQnZ91fnvDZweJSJQ=="],
 
     "@smithy/core": ["@smithy/core@3.37.0", "", { "dependencies": { "@smithy/types": "^4.19.0", "tslib": "^2.6.2" } }, "sha512-97imTcCyiPd8k0e9+ts/Sp0W65Dn9Ti357J7M09Ov4tI8Q1JDJVFSoAJtjEVKqfHEr3Pdo2jfolqKCaaiszH0g=="],
 
