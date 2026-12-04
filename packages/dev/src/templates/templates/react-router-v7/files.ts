@@ -39,34 +39,35 @@ import sdk from "sdk";
 
 import "./app.css";
 ${config.withAuth
-            ? `sdk.init({
-    auth: accessTokenFromCookie,
-});`
-            : ""
-        }
-
-${config.withAuth
             ? `
-export const loader = makeAuthLoader(
-    {
-        clientID: "client_id", // name your client id here
-        issuer: "http://localhost:4000", // url of cobalt auth
-        // the default subject schema is:
-        // the id is required, but you can add other fields here
-        // however, it has to match the configuration on the server side in the cobalt auth config
-        // see the auth.ts file in the cobalt server directory
-        // subjects: {
-        //   user: {
-        //     id: string(),
-        //   },
-        // },
+// One global resolver. Do not call sdk.init({ authToken }) or the deprecated
+// init({ auth: string }) per request — a static token races under concurrent SSR.
+// - SSR loaders pass the React Router request: sdk.query.profile().auth(request)
+// - Client calls omit .auth() and this reads document.cookie
+// - .auth("raw-token") still works
+sdk.init({
+    auth: (source) => {
+        if (typeof source === "string") return source;
+        if (source instanceof Request) {
+            return accessTokenFromCookie("accessToken", source);
+        }
+        return accessTokenFromCookie();
     },
-    (tokens) => {
-        sdk.init({
-            auth: tokens.tokens.access,
-        });
-    }
-);`
+});
+
+export const loader = makeAuthLoader({
+    clientID: "client_id", // name your client id here
+    issuer: "http://localhost:4000", // url of cobalt auth
+    // the default subject schema is:
+    // the id is required, but you can add other fields here
+    // however, it has to match the configuration on the server side in the cobalt auth config
+    // see the auth.ts file in the cobalt server directory
+    // subjects: {
+    //   user: {
+    //     id: string(),
+    //   },
+    // },
+});`
             : ""
         }
 
@@ -152,18 +153,18 @@ import sdk from "sdk";
 import { useLoaderData } from "react-router";
 
 ${config.withAuth
-            ? `// this is executed server side, the auth token is already set via the
-// makeAuthLoader function in the root.tsx file
-// you can also use a clientLoader function to make the query client side
-// for that the auth token is also set because of the \`sdk.init\` function in the root.tsx file
-// it uses the \`getAuthToken\` function to get the auth token. Client side it reads the \`accessToken\` cookie
-// and server side it reads the \`accessToken\` cookie from the request headers`
-            : ""
-        }
-export async function loader() {
+            ? `// SSR: pass this request into .auth(request). The resolver in root.tsx
+// reads the accessToken cookie from that request, so concurrent SSR stays isolated.
+// Client calls omit .auth() and the same resolver reads document.cookie.
+export async function loader({ request }: Route.LoaderArgs) {
+    const profile = await sdk.query.profile().auth(request);
+    return { profile };
+}`
+            : `export async function loader() {
     const profile = await sdk.query.profile();
     return { profile };
-}
+}`
+        }
 
 export default function Home() {
     const { profile } = useLoaderData<typeof loader>();
