@@ -1,7 +1,9 @@
 import reactRouterV7 from "./templates/react-router-v7";
+import reactRouterV8 from "./templates/react-router-v8";
 
 const templatesMap = {
     "react-router-v7": reactRouterV7,
+    "react-router-v8": reactRouterV8,
 };
 
 export type ProjectConfig = {

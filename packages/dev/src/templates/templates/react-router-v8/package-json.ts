@@ -1,0 +1,26 @@
+export const SCRIPTS = {
+    build: "react-router build",
+    dev: "react-router dev",
+    start: "react-router-serve ./build/server/index.js",
+    typecheck: "react-router typegen && tsc",
+};
+
+export const DEPENDENCIES = {
+    "@react-router/node": "^8.5.3",
+    "@react-router/serve": "^8.5.3",
+    isbot: "^5.1.36",
+    react: "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^8.5.3",
+};
+
+export const DEV_DEPENDENCIES = {
+    "@react-router/dev": "^8.5.3",
+    "@tailwindcss/vite": "^4.2.2",
+    "@types/node": "^22",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    tailwindcss: "^4.2.2",
+    typescript: "^5.9.3",
+    vite: "^8.0.3",
+};

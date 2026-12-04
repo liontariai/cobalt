@@ -230,7 +230,7 @@ Next steps:
 3. bun dev
 
 Your GraphQL server will be available at http://localhost:4000/graphql
-${config.template?.name === "react-router-v7"
+${config.template?.shortName === "rr7" || config.template?.shortName === "rr8"
             ? `
 Your React app will be available at http://localhost:4000`
             : ""
