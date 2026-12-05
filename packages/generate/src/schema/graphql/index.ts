@@ -288,7 +288,10 @@ ${enumValueTypeDefs.length ? `@type {${name}}` : ""}
                 .map((op) => op[1])
                 .join("\n")}
         }`
-            : "";
+            : `type Query {
+            """Present because GraphQL requires a Query type."""
+            _empty: String
+        }`;
         const mutation = hasMutation
             ? `type Mutation {
             ${ops
