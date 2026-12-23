@@ -19,6 +19,15 @@ import server_code_as_string from "../server.ts" with { type: "text" };
 // @ts-ignore
 import server_util_code_as_string from "../util.ts" with { type: "text" };
 
+declare const __COBALT_CORS_SOURCE__: string | undefined;
+
+const getServerCorsCode = () => {
+    if (typeof __COBALT_CORS_SOURCE__ === "string") {
+        return __COBALT_CORS_SOURCE__;
+    }
+    return fs.readFileSync(path.resolve(import.meta.dir, "../cors.ts"), "utf8");
+};
+
 type CobaltAuthConfig = import("@cobalt27/auth").CobaltAuthConfig;
 
 export const buildCommand = (program: Command) => {
@@ -51,10 +60,14 @@ export const buildCommand = (program: Command) => {
                 operationsDir,
                 ctxFile,
                 authFile,
-                schema,
-                writeSchemaOut,
+                gql,
+                openapi,
+                hasGraphQL,
+                writeGqlSchemaOut,
+                writeOpenapiSchemaOut,
                 writeTypesOut,
                 writeSdkOut,
+                writeRestSdkOut,
             } = await initializeAndCompile(options, async (authConfigFile) => {
                 // build and bootstrap cobalt-auth
                 process.env.COBALT_AUTH_DEV = "true";
@@ -79,9 +92,11 @@ export const buildCommand = (program: Command) => {
             });
 
             await Promise.all([
-                writeSchemaOut(),
+                writeGqlSchemaOut(),
+                writeOpenapiSchemaOut(),
                 writeTypesOut(),
                 writeSdkOut(),
+                writeRestSdkOut(),
             ]);
 
             console.log(`📁 Operations directory: ${operationsDir}`);
@@ -101,7 +116,13 @@ export const buildCommand = (program: Command) => {
 
                 .replaceAll(
                     "let _schema: string | undefined;",
-                    `import schema from "./schema.graphql" with { type: "text" }; let _schema = schema;`,
+                    hasGraphQL
+                        ? `import schema from "./schema.graphql" with { type: "text" }; let _schema = schema;`
+                        : `let _schema: string | undefined = undefined;`,
+                )
+                .replace(
+                    "let _hasGraphQL: boolean | undefined;",
+                    `let _hasGraphQL: boolean | undefined = ${hasGraphQL};`,
                 )
                 .replaceAll(
                     "process.env.COBALT_CTX_PATH",
@@ -196,36 +217,33 @@ export const buildCommand = (program: Command) => {
 
             const cobaltAuthManifest = usesCobaltAuth
                 ? `{
-                version: "${
-                    require(
-                        Bun.resolveSync(
-                            "@cobalt27/auth/package.json",
-                            process.cwd(),
-                        ),
-                    ).version
+                version: "${require(
+                    Bun.resolveSync(
+                        "@cobalt27/auth/package.json",
+                        process.cwd(),
+                    ),
+                ).version
                 }",
             }`
                 : "undefined";
             serverCodePatched = serverCodePatched.concat(`
                 const buildManifest = {
                     cobalt: {
-                        version: "${
-                            require(
-                                Bun.resolveSync(
-                                    "@cobalt27/dev/package.json",
-                                    process.cwd(),
-                                ),
-                            ).version
-                        }",
+                        version: "${require(
+                Bun.resolveSync(
+                    "@cobalt27/dev/package.json",
+                    process.cwd(),
+                ),
+            ).version
+                }",
                         build: {
                             operationsDir: "${operationsDir}",
                         },
                         cobaltAuth: ${cobaltAuthManifest},
                     },
                 };
-                ${
-                    usesCobaltAuth
-                        ? `
+                ${usesCobaltAuth
+                    ? `
                 if(process.env.COBALT_DEV_RETURN_MANIFEST) {
                     console.log("=== BUILD MANIFEST ===");
                     console.log(JSON.stringify(buildManifest, null, 2));
@@ -307,7 +325,7 @@ export const buildCommand = (program: Command) => {
                     console.log("🚀 Server started on port", httpServer.port);
                 }
                 `
-                        : `
+                    : `
                 if(process.env.COBALT_DEV_RETURN_MANIFEST) {
                     console.log("=== BUILD MANIFEST ===");
                     console.log(JSON.stringify(buildManifest, null, 2));
@@ -320,9 +338,18 @@ export const buildCommand = (program: Command) => {
                 }
             `);
 
-            writeFile(path.join(outDir, "schema.graphql"), schema);
+            if (hasGraphQL) {
+                writeFile(path.join(outDir, "schema.graphql"), gql);
+            }
+            if (openapi) {
+                writeFile(
+                    path.join(outDir, "schema.openapi.json"),
+                    JSON.stringify(openapi, null, 2),
+                );
+            }
             writeFile(path.join(outDir, "cobalt.server.ts"), serverCodePatched);
             writeFile(path.join(outDir, "util.ts"), server_util_code_as_string);
+            writeFile(path.join(outDir, "cors.ts"), getServerCorsCode());
 
             await Bun.build({
                 entrypoints: [path.join(outDir, "cobalt.server.ts")],
@@ -339,28 +366,28 @@ export const buildCommand = (program: Command) => {
                     .concat([
                         ...(usesCobaltAuth
                             ? [
-                                  "@openauthjs/openauth",
-                                  ".cobalt/auth/oauth",
-                                  "@standard-schema/spec",
-                                  "aws4fetch",
-                                  "jose",
-                                  "zenstack",
-                                  "@electric-sql/pglite",
-                                  "@prisma/client",
-                                  "@zenstackhq/runtime",
-                                  "@zenstackhq/sdk",
-                                  "pglite-prisma-adapter",
-                                  "prisma",
-                              ].concat(
-                                  Object.keys(
-                                      require(
-                                          Bun.resolveSync(
-                                              "@cobalt27/auth/package.json",
-                                              process.cwd(),
-                                          ),
-                                      ).dependencies,
-                                  ),
-                              )
+                                "@openauthjs/openauth",
+                                ".cobalt/auth/oauth",
+                                "@standard-schema/spec",
+                                "aws4fetch",
+                                "jose",
+                                "zenstack",
+                                "@electric-sql/pglite",
+                                "@prisma/client",
+                                "@zenstackhq/runtime",
+                                "@zenstackhq/sdk",
+                                "pglite-prisma-adapter",
+                                "prisma",
+                            ].concat(
+                                Object.keys(
+                                    require(
+                                        Bun.resolveSync(
+                                            "@cobalt27/auth/package.json",
+                                            process.cwd(),
+                                        ),
+                                    ).dependencies,
+                                ),
+                            )
                             : []),
                         "@cobalt27/generate",
                         "dotenv",
@@ -386,6 +413,7 @@ export const buildCommand = (program: Command) => {
             removeFile(path.join(outDir, "schema.graphql"));
             removeFile(path.join(outDir, "cobalt.server.ts"));
             removeFile(path.join(outDir, "util.ts"));
+            removeFile(path.join(outDir, "cors.ts"));
             removeFile(path.join(outDir, "cobalt-auth-sdk.ts"));
             removeFile(path.join(outDir, "cobalt-auth-compiled.ts"));
 
@@ -402,16 +430,17 @@ export const buildCommand = (program: Command) => {
                         "@cobalt27/runtime": "latest",
                         ...(usesCobaltAuth
                             ? {
-                                  "@cobalt27/auth": "latest",
-                                  "@cobalt27/dev": "latest",
-                                  zenstack: "2.16.1",
-                                  "@electric-sql/pglite": "latest",
-                              }
+                                "@cobalt27/auth": "latest",
+                                "@cobalt27/dev": "latest",
+                                zenstack: "2.16.1",
+                                "@electric-sql/pglite": "latest",
+                            }
                             : {}),
 
                         graphql: "^16.8.1",
                         "graphql-sse": "^2.5.4",
                         "@graphql-tools/schema": "^10.0.0",
+                        hono: "^4.8.0",
                         ...Object.fromEntries(
                             Object.entries(
                                 projectPackageJson.dependencies,
@@ -533,15 +562,14 @@ ${copiedEnvFile ? `COPY --from=builder /app/.env ./.env` : ""}
 
 ${usesCobaltAuth ? `ENV OPENAUTH_ISSUER=\${OPENAUTH_ISSUER:-http://localhost:4000}` : ""}
 ${usesCobaltAuth ? `ENV COBALT_AUTH_DATABASE_URL=\${COBALT_AUTH_DATABASE_URL:-/app/node_modules/.cobalt/auth/server/db/pglite_data}` : ""}
-${
-    usesCobaltAuth
-        ? `
+${usesCobaltAuth
+                        ? `
 # For some reason, we need to run the init command twice to ensure the database is initialized. 
 # There may be an error initially with wasm related to pglite. 
 RUN bunx cobalt auth init && bunx cobalt auth init
 `
-        : ""
-}
+                        : ""
+                    }
 
 EXPOSE 4000
 CMD ["bunx", "cobalt", "start"]

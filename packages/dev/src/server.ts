@@ -2,12 +2,15 @@ import type { CobaltAuthConfig } from "@cobalt27/auth";
 import { makeExecutableSchema } from "@graphql-tools/schema";
 import { createHandler } from "graphql-sse/lib/use/fetch";
 import { makeGraphQLHandler } from "./util";
+import { corsifyHeaders, corsifyResponse } from "./cors";
 import { readFileSync } from "fs";
 
 import ts from "typescript";
 import tar from "tar-stream";
+import type { IResolvers } from "@graphql-tools/utils";
 
 let _schema: string | undefined;
+let _hasGraphQL: boolean | undefined;
 let _ctxFile: any;
 let _resolversFile: any;
 let _cobaltAuth: any;
@@ -19,8 +22,8 @@ if (process.env.COMPILE_TIME) {
     _cobaltAuth = require(process.env.COBALT_AUTH_CONFIG_FILEPATH!);
 }
 
-if (!_schema) {
-    _schema = readFileSync(process.env.COBALT_SCHEMA_PATH!, "utf8");
+if (!_schema && _hasGraphQL !== false && process.env.COBALT_SCHEMA_PATH) {
+    _schema = readFileSync(process.env.COBALT_SCHEMA_PATH, "utf8");
 }
 
 let cobaltAuth: CobaltAuthConfig["issuer"] | undefined;
@@ -44,10 +47,37 @@ if (!_cobaltAuth) {
 
 const port = process.env.COBALT_PORT || process.env.PORT || 4000;
 
-const gqlSchema = makeExecutableSchema({
-    typeDefs: _schema!,
-    resolvers: _resolversFile,
-});
+const hasRealGraphQLTypeDefs = (schema?: string): boolean => {
+    if (!schema) return false;
+    const stripped = schema
+        .replace(/"""[\s\S]*?"""/g, "")
+        .replace(/"(?:\\.|[^"\\])*"/g, "")
+        .replace(/#[^\n]*/g, "");
+    if (/\b(?:extend\s+)?type\s+(Mutation|Subscription)\b/.test(stripped)) {
+        return true;
+    }
+    if (/\bextend\s+type\s+Query\b/.test(stripped)) {
+        return true;
+    }
+    const queryMatch = /\btype\s+Query\s*\{([^}]*)\}/.exec(stripped);
+    if (!queryMatch) return false;
+    const body = queryMatch[1].trim();
+    return body.length > 0 && !/^_empty\s*:\s*String$/.test(body);
+};
+
+const hasGraphQL = _hasGraphQL ?? hasRealGraphQLTypeDefs(_schema);
+
+const gqlSchema =
+    hasGraphQL && _schema
+        ? makeExecutableSchema({
+              typeDefs: _schema,
+              resolvers: (() => {
+                  const { createRestApp: _createRestApp, ...gqlResolvers } =
+                      _resolversFile as Record<string, unknown>;
+                  return gqlResolvers;
+              })() as IResolvers<any, any>,
+          })
+        : undefined;
 
 const ctx = _ctxFile.default as CobaltCtxFactory;
 const ctxFactory = async (req: Request) => ({
@@ -61,20 +91,24 @@ const ctxFactory = async (req: Request) => ({
     })),
 });
 
-const sse = createHandler({
-    schema: gqlSchema,
-    context: ctxFactory as any,
-});
-const graphqlHandler = makeGraphQLHandler(gqlSchema, ctxFactory as any);
+const sse =
+    gqlSchema &&
+    createHandler({
+        schema: gqlSchema,
+        context: ctxFactory as any,
+    });
+const graphqlHandler =
+    gqlSchema && makeGraphQLHandler(gqlSchema, ctxFactory as any);
 
-const corsifyHeaders = (headers?: Headers) => {
-    return {
-        ...Object.entries(headers ?? {}),
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    };
-};
+const restApp = (
+    _resolversFile as {
+        createRestApp?: (
+            ctxFactory: (req: Request) => Promise<any>,
+        ) => {
+            fetch: (req: Request) => Promise<Response | undefined>;
+        };
+    }
+).createRestApp?.(ctxFactory);
 
 export const startServer = () => {
     return Bun.serve({
@@ -91,16 +125,18 @@ export const startServer = () => {
                 });
             }
 
-            if (path === "/graphql" || path === "/cobalt") {
+            if (
+                graphqlHandler &&
+                sse &&
+                (path === "/graphql" || path === "/cobalt")
+            ) {
                 // handle non-sse requests
                 if (!req.headers.get("accept")?.includes("text/event-stream")) {
                     try {
                         const resp = await graphqlHandler(req);
                         return new Response(resp.body, {
                             status: resp.status || 200,
-                            headers: {
-                                ...corsifyHeaders(new Headers(resp.headers)),
-                            },
+                            headers: corsifyHeaders(resp.headers),
                         });
                     } catch (e) {
                         console.error("Error in graphqlHandler", e);
@@ -115,14 +151,11 @@ export const startServer = () => {
                 try {
                     const respWithStream = await sse(req);
                     const stream = respWithStream.body as ReadableStream;
+                    const sseHeaders = corsifyHeaders(respWithStream.headers);
+                    sseHeaders.set("Content-Type", "text/event-stream");
 
                     return new Response(stream, {
-                        headers: {
-                            ...corsifyHeaders(
-                                new Headers(respWithStream.headers),
-                            ),
-                            "Content-Type": "text/event-stream",
-                        },
+                        headers: sseHeaders,
                         status: respWithStream.status,
                         statusText: respWithStream.statusText,
                     });
@@ -134,6 +167,7 @@ export const startServer = () => {
                 }
             }
             if (
+                gqlSchema &&
                 process.env.ENABLE_SDK_INSTALL_ENDPOINT &&
                 path.startsWith("/cobalt/sdk")
             ) {
@@ -203,10 +237,10 @@ export const startServer = () => {
                             return ts.getDefaultLibFilePath(compilerOptions) ===
                                 fName
                                 ? ts.createSourceFile(
-                                      fName,
-                                      ts.sys.readFile(fName) || "",
-                                      languageVersion,
-                                  )
+                                    fName,
+                                    ts.sys.readFile(fName) || "",
+                                    languageVersion,
+                                )
                                 : undefined;
                         },
                         writeFile: (fName, content) => {
@@ -360,6 +394,20 @@ export const startServer = () => {
                         "Content-Length": gzippedBuffer.length.toString(),
                     },
                 });
+            }
+
+            if (restApp) {
+                try {
+                    const restResp = await restApp.fetch(req);
+                    if (restResp) {
+                        return corsifyResponse(restResp);
+                    }
+                } catch (e) {
+                    console.error("Error in restApp", e);
+                    return new Response("Internal Server Error", {
+                        status: 500,
+                    });
+                }
             }
 
             if (cobaltAuth?.cobalt?.authserver) {
