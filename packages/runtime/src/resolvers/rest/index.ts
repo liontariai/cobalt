@@ -1,3 +1,4 @@
+import { Hono } from "hono/tiny";
 import { AuthError, makeAuthedCTX, type CTX } from "../context";
 
 export type LeafCoerce = "string" | "number" | "boolean";
@@ -30,7 +31,7 @@ export type RESTRoute = {
 
 export type RESTApp = {
     fetch: (req: Request) => Promise<Response | undefined>;
-    match: (req: Request) => RESTRouteHandler | undefined;
+    app: Hono;
 };
 
 class BadRequestError extends Error {
@@ -42,12 +43,7 @@ class BadRequestError extends Error {
     }
 }
 
-const normalizePath = (pathname: string): string => {
-    if (pathname.length > 1 && pathname.endsWith("/")) {
-        return pathname.replace(/\/+$/, "") || "/";
-    }
-    return pathname;
-};
+const missResponses = new WeakSet<Response>();
 
 const parseQuery = (req: Request): Record<string, string> => {
     const query: Record<string, string> = {};
@@ -214,30 +210,31 @@ export const createRestHandler = (
     routes: RESTRoute[],
     ctxFactory: RESTCtxFactory,
 ): RESTApp => {
-    const routeMap = new Map<string, RESTRouteHandler>();
+    const app = new Hono({ strict: false });
+
     for (const route of routes) {
-        const key = `${route.method.toUpperCase()} ${normalizePath(route.path)}`;
-        routeMap.set(key, route.handler);
+        app.on(route.method, route.path, async (c) => {
+            const rawCtx = await ctxFactory(c.req.raw);
+            const ctx: CTX = {
+                headers: c.req.raw.headers,
+                __cobalt: undefined as unknown as CTX["__cobalt"],
+                ...(rawCtx ?? {}),
+            };
+            return route.handler(c.req.raw, ctx);
+        });
     }
 
-    const match = (req: Request): RESTRouteHandler | undefined => {
-        const pathname = normalizePath(new URL(req.url).pathname);
-        const key = `${req.method.toUpperCase()} ${pathname}`;
-        return routeMap.get(key);
-    };
+    app.notFound(() => {
+        const miss = new Response(null, { status: 404 });
+        missResponses.add(miss);
+        return miss;
+    });
 
     const fetch = async (req: Request): Promise<Response | undefined> => {
-        const handler = match(req);
-        if (!handler) return undefined;
-
-        const rawCtx = await ctxFactory(req);
-        const ctx: CTX = {
-            headers: req.headers,
-            __cobalt: undefined as unknown as CTX["__cobalt"],
-            ...(rawCtx ?? {}),
-        };
-        return handler(req, ctx);
+        const resp = await app.fetch(req);
+        if (missResponses.has(resp)) return undefined;
+        return resp;
     };
 
-    return { fetch, match };
+    return { fetch, app };
 };
