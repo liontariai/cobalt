@@ -8,6 +8,7 @@ import type { BunWebSocketData } from "hono/bun";
 
 // strange work around
 import { makeGraphQLHandler } from "../util-2";
+import { corsifyHeaders, corsifyResponse } from "../cors";
 
 import { findOperationsDir, initializeAndCompile } from "./shared";
 import path from "path";
@@ -24,8 +25,6 @@ export const devCommand = (program: Command) => {
         .description("Start the development server")
         .option("--dir <dir>", "Directory to search for operation endpoints")
         .option("--sdk-out <path>", "Custom path to save the samarium-sdk to")
-        .option("--gql", "Use GraphQL", true)
-        .option("--rest", "Use REST", false)
         .option("-p, --port <port>", "Port to run the server on", "4000")
         .option("--pretty", "Format the output graphql/openapi schema", true)
         .action(async (options) => {
@@ -42,23 +41,26 @@ export const devCommand = (program: Command) => {
             const startDev = async (prevServer?: Server<BunWebSocketData>) => {
                 let authserver:
                     | import("hono/tiny").Hono<
-                          {
-                              Variables: {
-                                  authorization: AuthorizationState;
-                              };
-                          },
-                          {},
-                          "/auth"
-                      >
+                        {
+                            Variables: {
+                                authorization: AuthorizationState;
+                            };
+                        },
+                        {},
+                        "/auth"
+                    >
                     | undefined;
                 let cobaltAuth: CobaltAuthConfig["issuer"];
 
                 let {
                     ctxFile,
                     gqlSchema,
-                    writeSchemaOut,
+                    resolversPath,
+                    writeGqlSchemaOut,
+                    writeOpenapiSchemaOut,
                     writeTypesOut,
                     writeSdkOut,
+                    writeRestSdkOut,
                 } = await initializeAndCompile(
                     options,
                     async (authConfigFile) => {
@@ -88,9 +90,11 @@ export const devCommand = (program: Command) => {
                 );
 
                 await Promise.all([
-                    writeSchemaOut(),
+                    writeGqlSchemaOut(),
+                    writeOpenapiSchemaOut(),
                     writeTypesOut(),
                     writeSdkOut(),
+                    writeRestSdkOut(),
                 ]);
 
                 if (require.cache[ctxFile]) {
@@ -113,24 +117,27 @@ export const devCommand = (program: Command) => {
                     })),
                 });
 
-                const sse = createHandler({
-                    schema: gqlSchema,
-                    context: ctxFactory as any,
-                });
-                const graphqlHandler = makeGraphQLHandler(
-                    gqlSchema,
-                    ctxFactory as any,
-                );
+                const sse =
+                    gqlSchema &&
+                    createHandler({
+                        schema: gqlSchema,
+                        context: ctxFactory as any,
+                    });
+                const graphqlHandler =
+                    gqlSchema &&
+                    makeGraphQLHandler(gqlSchema, ctxFactory as any);
 
-                const corsifyHeaders = (headers?: Headers) => {
-                    return {
-                        ...Object.entries(headers ?? {}),
-                        "Access-Control-Allow-Origin": "*",
-                        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                        "Access-Control-Allow-Headers":
-                            "Content-Type, Authorization",
+                if (require.cache[resolversPath]) {
+                    delete require.cache[resolversPath];
+                }
+                const resolvers = require(resolversPath) as {
+                    createRestApp?: (
+                        ctxFactory: (req: Request) => Promise<any>,
+                    ) => {
+                        fetch: (req: Request) => Promise<Response | undefined>;
                     };
                 };
+                const restApp = resolvers.createRestApp?.(ctxFactory);
 
                 const fetchFn: (
                     this: Server<BunWebSocketData>,
@@ -144,7 +151,11 @@ export const devCommand = (program: Command) => {
                         });
                     }
 
-                    if (path === "/graphql" || path === "/cobalt") {
+                    if (
+                        graphqlHandler &&
+                        sse &&
+                        (path === "/graphql" || path === "/cobalt")
+                    ) {
                         // handle non-sse requests
                         if (
                             !req.headers
@@ -154,11 +165,7 @@ export const devCommand = (program: Command) => {
                             const resp = await graphqlHandler(req);
                             return new Response(resp.body, {
                                 status: resp.status || 200,
-                                headers: {
-                                    ...corsifyHeaders(
-                                        new Headers(resp.headers),
-                                    ),
-                                },
+                                headers: corsifyHeaders(resp.headers),
                             });
                         }
 
@@ -166,20 +173,19 @@ export const devCommand = (program: Command) => {
                         // which already contains a proper streaming response
                         const respWithStream = await sse(req);
                         const stream = respWithStream.body as ReadableStream;
+                        const sseHeaders = corsifyHeaders(
+                            respWithStream.headers,
+                        );
+                        sseHeaders.set("Content-Type", "text/event-stream");
 
                         return new Response(stream, {
-                            headers: {
-                                ...corsifyHeaders(
-                                    new Headers(respWithStream.headers),
-                                ),
-                                "Content-Type": "text/event-stream",
-                            },
+                            headers: sseHeaders,
                             status: respWithStream.status,
                             statusText: respWithStream.statusText,
                         });
                     }
 
-                    if (path.startsWith("/cobalt/sdk")) {
+                    if (gqlSchema && path.startsWith("/cobalt/sdk")) {
                         const Samarium = await import("@samarium.sdk/make");
                         const sdk =
                             await new Samarium.GraphQLGenerator.Generator(
@@ -249,10 +255,10 @@ export const devCommand = (program: Command) => {
                                         compilerOptions,
                                     ) === fName
                                         ? ts.createSourceFile(
-                                              fName,
-                                              ts.sys.readFile(fName) || "",
-                                              languageVersion,
-                                          )
+                                            fName,
+                                            ts.sys.readFile(fName) || "",
+                                            languageVersion,
+                                        )
                                         : undefined;
                                 },
                                 writeFile: (fName, content) => {
@@ -422,6 +428,13 @@ export const devCommand = (program: Command) => {
                                     gzippedBuffer.length.toString(),
                             },
                         });
+                    }
+
+                    if (restApp) {
+                        const restResp = await restApp.fetch(req);
+                        if (restResp) {
+                            return corsifyResponse(restResp);
+                        }
                     }
 
                     if (authserver) {

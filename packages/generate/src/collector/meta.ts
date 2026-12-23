@@ -10,6 +10,7 @@ import type {
     CodegenOptions,
     OperationType,
 } from "./types";
+import { HTTP_METHODS, isHttpMethod } from "./types";
 export {
     type FieldMeta,
     type SchemaMeta,
@@ -38,8 +39,17 @@ const camelCase = (parts: string[]) => {
         .join("");
 };
 
-const RE_OPERATION_TYPE =
-    /export (async )?function(\*)? (Query|Mutation|Subscription)/g;
+const OPERATION_NAMES = [
+    "Query",
+    "Mutation",
+    "Subscription",
+    ...HTTP_METHODS,
+] as const;
+
+const RE_OPERATION_TYPE = new RegExp(
+    `export\\s+(?:async\\s+)?function(?:\\s*\\*)?\\s+(${OPERATION_NAMES.join("|")})\\b(?=\\s*[<(])`,
+    "g",
+);
 
 const makeHelperTypes = (
     filename: string,
@@ -50,6 +60,25 @@ const makeHelperTypes = (
     const fileIsType = typesDir && filename.startsWith(typesDir);
 
     if (fileIsOperation) {
+        const opsEntries = OPERATION_NAMES.map(
+            (n) =>
+                `${n}: Extract<exportedKeys, "${n}"> extends "${n}" ? typeof F["${n}"] : never;`,
+        ).join("\n            ");
+        const opAliases = OPERATION_NAMES.map(
+            (n) =>
+                `type ${n}Op = Ops["${n}"];
+        type ${n}Args = Parameters<${n}Op>;
+        type ${n}Ret = Awaited<ReturnType<${n}Op>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<${n}Op>>;`,
+        ).join("\n        ");
+        const resolverTypes = OPERATION_NAMES.map(
+            (n) =>
+                `type ${n}RESOLVER = {
+            args: ${n}Args;
+            return: ${n}Ret;
+            __typename: __typename;
+        };`,
+        ).join("\n        ");
+
         return `
         /// <reference types="@cobalt27/runtime" />
         import type * as F from "${filename.replace(
@@ -59,40 +88,16 @@ const makeHelperTypes = (
         
         type exportedKeys = keyof typeof F;
         type Ops = {
-            Query: Extract<exportedKeys, "Query"> extends "Query" ? typeof F["Query"] : never;
-            Mutation: Extract<exportedKeys, "Mutation"> extends "Mutation" ? typeof F["Mutation"] : never;
-            Subscription: Extract<exportedKeys, "Subscription"> extends "Subscription" ? typeof F["Subscription"] : never;
+            ${opsEntries}
         }
 
-        type QueryOp = Ops["Query"];
-        type QueryArgs = Parameters<QueryOp>;
-        type QueryRet = Awaited<ReturnType<QueryOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<QueryOp>>;
-        type MutationOp = Ops["Mutation"];
-        type MutationArgs = Parameters<MutationOp>;
-        type MutationRet = Awaited<ReturnType<MutationOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<MutationOp>>;
-        type SubscriptionOp = Ops["Subscription"];
-        type SubscriptionArgs = Parameters<SubscriptionOp>;
-        type SubscriptionRet = Awaited<ReturnType<SubscriptionOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<SubscriptionOp>>;
+        ${opAliases}
 
         type __typename = Extract<exportedKeys, "__typename"> extends "__typename"
             ? typeof F.__typename
             : never;
 
-        type QueryRESOLVER = {
-            args: QueryArgs;
-            return: QueryRet;
-            __typename: __typename;
-        };
-        type MutationRESOLVER = {
-            args: MutationArgs;
-            return: MutationRet;
-            __typename: __typename;
-        };
-        type SubscriptionRESOLVER = {
-            args: SubscriptionArgs;
-            return: SubscriptionRet;
-            __typename: __typename;
-        };
+        ${resolverTypes}
         `;
     } else if (fileIsType) {
         return `
@@ -312,7 +317,7 @@ export const gatherMetaFromFiles = async (
         if (fileType === "operation") {
             const operationTypes = new Set(
                 [...content.matchAll(RE_OPERATION_TYPE)].map(
-                    (m) => m[3] as OperationType,
+                    (m) => m[1] as OperationType,
                 ),
             );
 
@@ -424,13 +429,17 @@ export const gatherMetaFromFiles = async (
                     }
                 }
 
+                const pathSegments = [
+                    ...namespacingArray,
+                    filename === "index.ts"
+                        ? ""
+                        : filename.replace(/\.ts$/, ""),
+                ].filter(Boolean);
+
                 meta.operations.push({
                     file: file,
                     operation: operationType,
-                    name: camelCase([
-                        ...namespacingArray,
-                        filename === "index.ts" ? "" : filename,
-                    ]).replaceAll(".ts", ""),
+                    name: camelCase(pathSegments),
                     description: checker
                         .getSymbolsInScope(
                             originalSourceFile!.endOfFileToken,
@@ -442,6 +451,12 @@ export const gatherMetaFromFiles = async (
                         .join(""),
                     args: args?.type.fields ?? [],
                     type: ret.type,
+                    rest: isHttpMethod(operationType)
+                        ? {
+                            method: operationType,
+                            path: `/${pathSegments.join("/")}`,
+                        }
+                        : undefined,
                 });
 
                 if (options.onFileCollected) {
@@ -1035,20 +1050,23 @@ export const gatherMetaForType = (
         // so we can get the valueDeclaration from the symbol of the NodeObject in declarations[0]
         (symbol?.declarations?.[0] as unknown as ts.Type)?.symbol
             ?.valueDeclaration;
+    const callerMarkedOptional = tsTypeAndSymbol.overrideIsNonNull === false;
     let overrideIsNonNull = tsTypeAndSymbol.overrideIsNonNull ?? undefined;
+    let sawNull = (_tsType.flags & ts.TypeFlags.Null) !== 0;
+    let sawUndefined =
+        (_tsType.flags & ts.TypeFlags.Undefined) !== 0 || callerMarkedOptional;
     if (_tsType.isUnion()) {
-        const hasUndefinedOrNullUnion = _tsType.types.some((t, i, arr) => {
-            const isNullOrUndefined =
-                (t.flags & ts.TypeFlags.Null) !== 0 ||
-                (t.flags & ts.TypeFlags.Undefined) !== 0;
-            if (isNullOrUndefined) {
-                overrideIsNonNull = false;
-                return false;
-            }
-            return true;
-        });
+        let hasNonNullMember = false;
+        for (const t of _tsType.types) {
+            const isNull = (t.flags & ts.TypeFlags.Null) !== 0;
+            const isUndefined = (t.flags & ts.TypeFlags.Undefined) !== 0;
+            if (isNull) sawNull = true;
+            if (isUndefined) sawUndefined = true;
+            if (!isNull && !isUndefined) hasNonNullMember = true;
+            if (isNull || isUndefined) overrideIsNonNull = false;
+        }
 
-        if (hasUndefinedOrNullUnion) {
+        if (hasNonNullMember && (sawNull || sawUndefined)) {
             tsType = _tsType.getNonNullableType();
         }
     }
@@ -1061,7 +1079,11 @@ export const gatherMetaForType = (
         declaration.questionToken
     ) {
         overrideIsNonNull = false;
+        sawUndefined = true;
         removeUndefinedFromTypeNameBcItComesFromOptional = true;
+    }
+    if (symbol && (symbol.flags & ts.SymbolFlags.Optional) !== 0) {
+        sawUndefined = true;
     }
 
     let meta: TypeMeta = {
@@ -1087,6 +1109,8 @@ export const gatherMetaForType = (
             (!((tsType.flags & ts.TypeFlags.Undefined) !== 0) &&
                 !((tsType.flags & ts.TypeFlags.Null) !== 0)) ??
             (symbol ? !((symbol.flags & ts.SymbolFlags.Optional) !== 0) : true),
+        isOptional: sawUndefined,
+        isNullable: sawNull,
 
         isScalar: false,
         scalarTSType: undefined,
@@ -1131,9 +1155,21 @@ export const gatherMetaForType = (
 
     collector.addTypeReference(identifyingTypeName, path.join("."));
 
-    // Handle already processed types
+    // Handle already processed types. Flags are per use: `string | null` and
+    // `string?` share a name but must not share nullability.
     if (collector.hasType(identifyingTypeName)) {
-        return collector.getType(identifyingTypeName);
+        const existing = collector.getType(identifyingTypeName);
+        if (
+            existing.isOptional === meta.isOptional &&
+            existing.isNullable === meta.isNullable
+        ) {
+            return existing;
+        }
+        return {
+            ...existing,
+            isOptional: meta.isOptional,
+            isNullable: meta.isNullable,
+        };
     } else {
         meta.name = identifyingTypeName;
         collector.addType(meta);
@@ -1166,11 +1202,15 @@ export const gatherMetaForType = (
                 collectOuterTypeMetadata,
             );
             const depth = (meta.isList += arraymeta?.isList ?? 0);
+            const listIsOptional = meta.isOptional;
+            const listIsNullable = meta.isNullable;
             const newmeta = {
                 ...arraymeta,
                 isList: depth,
                 name: `${Array(depth).fill("[").join("")}${arraymeta.name.replaceAll("[", "").replaceAll("]", "")}${Array(depth).fill("]").join("")}`,
                 tsTypeName: `${arraymeta.tsTypeName?.replaceAll("[]", "")}${Array(depth).fill("[]").join("")}`,
+                isOptional: listIsOptional,
+                isNullable: listIsNullable,
             };
             newmeta.ofType = {
                 ...arraymeta,
@@ -1478,11 +1518,18 @@ export const gatherMetaForType = (
                     !!tupleTypeTarget.labeledElementDeclarations?.[i]
                         ?.questionToken;
 
-                if (isOptional && tupleMeta.isNonNull) {
+                if (isOptional) {
                     tupleMeta = {
                         ...tupleMeta,
-                        name: tupleMeta.name.slice(0, -1),
-                        isNonNull: false,
+                        isOptional: true,
+                        ...(tupleMeta.isNonNull
+                            ? {
+                                  name: tupleMeta.name.endsWith("!")
+                                      ? tupleMeta.name.slice(0, -1)
+                                      : tupleMeta.name,
+                                  isNonNull: false,
+                              }
+                            : {}),
                     };
                 }
 

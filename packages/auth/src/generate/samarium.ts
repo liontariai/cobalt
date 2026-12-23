@@ -13,8 +13,11 @@ import { makeGraphQLHandler } from "./graphql-util";
 
 export const generateSmCoAppFromOperations = async (operationsDir: string) => {
     const generator = new Generator();
-    const { schema, entrypoint, tsTypes } =
-        await generator.generate(operationsDir);
+    const {
+        gql: schema,
+        entrypoint,
+        tsTypes,
+    } = await generator.generate(operationsDir);
 
     const cobaltAuthDir = path.join(findNodeModulesDir(), ".cobalt", "auth");
     const ctxfile = path.resolve(operationsDir, "..", "ctx.ts");

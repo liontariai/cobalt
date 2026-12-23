@@ -1,4 +1,11 @@
 import { build } from "bun";
+import fs from "fs";
+import path from "path";
+
+const corsSource = fs.readFileSync(
+    path.join(import.meta.dir, "src/cors.ts"),
+    "utf8",
+);
 
 // esm output
 await build({
@@ -8,14 +15,15 @@ await build({
         "graphql-sse",
         "@graphql-tools/schema",
     ]),
+    define: {
+        __COBALT_CORS_SOURCE__: JSON.stringify(corsSource),
+    },
     outdir: "./dist/esm",
     format: "esm",
     target: "bun",
     sourcemap: "inline",
 }).then((output) => {
     // write "#!/usr/bin/env bun" to the top of the file
-    const fs = require("fs");
-    const path = require("path");
     const file = path.join(output.outputs[0].path);
     const content = fs.readFileSync(file, "utf8");
     fs.writeFileSync(file, "#!/usr/bin/env bun\n" + content);

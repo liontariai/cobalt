@@ -4,11 +4,16 @@ import { $ } from "bun";
 import prettier from "prettier";
 import { Generator } from "@cobalt27/generate";
 import { makeExecutableSchema } from "@graphql-tools/schema";
-import { GraphQLGenerator, Flavors } from "@samarium.sdk/make";
+import {
+    GraphQLGenerator,
+    OpenAPIGenerator,
+    Flavors,
+} from "@samarium.sdk/make";
 import type {
     OperationMeta,
     TypeMeta,
 } from "@cobalt27/generate/src/collector/types";
+import type { OpenAPISchema } from "@cobalt27/generate/src/schema/openapi";
 
 const cwd = process.cwd();
 
@@ -83,12 +88,17 @@ export const initializeAndCompile = async (
     initCobaltAuthFn?: (authConfigFile: string) => Promise<void>,
     silent: boolean = false,
     overrideWriteOuts?: {
-        writeSchemaOut?: (outpath: string, schema: string) => Promise<string>;
+        writeGqlSchemaOut?: (outpath: string, schema: string) => Promise<string>;
+        writeOpenapiSchemaOut?: (
+            outpath: string,
+            openapi: OpenAPISchema,
+        ) => Promise<string>;
         writeTypesOut?: (
             outpath: string,
             tsTypes: Record<string, string>,
         ) => Promise<string>;
-        writeSdkOut?: (outpath: string, sdk: string) => Promise<string>;
+        writeGqlSdkOut?: (outpath: string, sdk: string) => Promise<string>;
+        writeOpenapiSdkOut?: (outpath: string, sdk: string) => Promise<string>;
         writeResolversOut?: (
             outpath: string,
             entrypoint: string,
@@ -159,15 +169,13 @@ export const initializeAndCompile = async (
     const t1 = performance.now();
     const generator = new Generator();
 
-    let { schema, entrypoint, tsTypes } = await generator.generate(
-        operationsDir,
-        {
+    let { gql, openapi, entrypoint, tsTypes, hasGraphQL, hasREST } =
+        await generator.generate(operationsDir, {
             operationFilesGlob: options.operationFilesGlob,
             typeFilesGlob: options.typeFilesGlob,
             onFileCollected: options.onFileCollected,
             $$typesSymbol: options.$$typesSymbol,
-        },
-    );
+        });
 
     const t2 = performance.now();
     if (!silent) {
@@ -176,21 +184,39 @@ export const initializeAndCompile = async (
 
     if (options.pretty) {
         try {
-            schema = await prettier.format(schema, { parser: "graphql" });
+            gql = await prettier.format(gql, { parser: "graphql" });
         } catch (e) {
             console.error("Failed to format schema, skipping pretty printing");
         }
     }
 
-    let schemaOutpath = resolve("./.cobalt/schema.graphql", false)!;
-    let writeSchemaOut = async () => {
-        await Bun.write(Bun.file(schemaOutpath), schema);
-        return schemaOutpath;
+    let gqlSchemaOutpath = resolve("./.cobalt/schema.graphql", false)!;
+    let writeGqlSchemaOut = async () => {
+        if (!hasGraphQL) return gqlSchemaOutpath;
+        await Bun.write(Bun.file(gqlSchemaOutpath), gql);
+        return gqlSchemaOutpath;
     };
-    if (overrideWriteOuts?.writeSchemaOut) {
-        writeSchemaOut = async () => {
-            await overrideWriteOuts.writeSchemaOut!(schemaOutpath, schema);
-            return schemaOutpath;
+    if (overrideWriteOuts?.writeGqlSchemaOut) {
+        writeGqlSchemaOut = async () => {
+            await overrideWriteOuts.writeGqlSchemaOut!(gqlSchemaOutpath, gql);
+            return gqlSchemaOutpath;
+        };
+    }
+
+    let openapiSchemaOutpath = resolve("./.cobalt/schema.openapi.json", false)!;
+    let writeOpenapiSchemaOut = async () => {
+        if (!openapi) return openapiSchemaOutpath;
+        await Bun.write(
+            Bun.file(openapiSchemaOutpath),
+            JSON.stringify(openapi, null, options.pretty ? 2 : 0),
+        );
+        return openapiSchemaOutpath;
+    };
+    if (overrideWriteOuts?.writeOpenapiSchemaOut) {
+        writeOpenapiSchemaOut = async () => {
+            if (!openapi) return openapiSchemaOutpath;
+            await overrideWriteOuts.writeOpenapiSchemaOut!(openapiSchemaOutpath, openapi);
+            return openapiSchemaOutpath;
         };
     }
 
@@ -223,51 +249,108 @@ export const initializeAndCompile = async (
         };
     }
 
+    const port = options.port || 4000;
+    const sdkout = options.sdkOut ?? resolve("./.cobalt/sdk.ts", false)!;
+    const restSdkOut = sdkout.replace(/\.ts$/, ".rest.ts");
+
     let gqlSchema;
+    let sdkContent = "";
+    let restSdkContent = "";
+    let writeSdkOut = async () => sdkout;
+    let writeRestSdkOut = async () => restSdkOut;
+
     try {
         if (require.cache[resolversPath]) {
             delete require.cache[resolversPath];
         }
 
-        gqlSchema = makeExecutableSchema({
-            typeDefs: schema,
-            resolvers: {
-                ...require(resolversPath),
-            },
-        });
+        if (hasGraphQL) {
+            const resolversModule = require(resolversPath) as {
+                createRestApp?: (
+                    ctxFactory: (req: Request) => Promise<any>,
+                ) => {
+                    fetch: (req: Request) => Promise<Response | undefined>;
+                };
+            } & Parameters<typeof makeExecutableSchema>[0]["resolvers"];
+            const { createRestApp: _createRestApp, ...gqlResolvers } =
+                resolversModule;
 
-        const t3 = performance.now();
+            gqlSchema = makeExecutableSchema({
+                typeDefs: gql,
+                resolvers: gqlResolvers,
+            });
 
-        const sdk = await new GraphQLGenerator.Generator(
-            Flavors.GraphQL.default,
-        ).generate({
-            schema: gqlSchema,
-            options: {},
-            authConfig: {
-                headerName: "Authorization",
-            },
-        });
+            const t3 = performance.now();
 
-        const t4 = performance.now();
-        if (!silent) {
-            console.log(`🚀  SDK took ${(t4 - t3).toFixed(2)} ms`);
+            const sdk = await new GraphQLGenerator.Generator(
+                Flavors.GraphQL.default,
+            ).generate({
+                schema: gqlSchema,
+                options: {},
+                authConfig: {
+                    headerName: "Authorization",
+                },
+            });
+
+            const t4 = performance.now();
+            if (!silent) {
+                console.log(`🚀  SDK took ${(t4 - t3).toFixed(2)} ms`);
+            }
+
+            sdkContent = sdk
+                .replaceAll("[AUTH_HEADER_NAME]", "Authorization")
+                .replaceAll("[ENDPOINT]", `http://localhost:${port}/graphql`);
         }
 
-        const sdkout = options.sdkOut ?? resolve("./.cobalt/sdk.ts", false)!;
+        if (openapi) {
+            try {
+                const t5 = performance.now();
+                const restSdk = await new OpenAPIGenerator.Generator(
+                    Flavors.OpenAPI.default,
+                ).generate({
+                    schema: openapi as any,
+                    options: {},
+                    authConfig: {
+                        headerName: "Authorization",
+                    },
+                });
+                const t6 = performance.now();
+                if (!silent) {
+                    console.log(`🚀  REST SDK took ${(t6 - t5).toFixed(2)} ms`);
+                }
 
-        const port = options.port || 4000;
+                restSdkContent = restSdk
+                    .replaceAll("[AUTH_HEADER_NAME]", "Authorization")
+                    .replaceAll("[ENDPOINT]", `http://localhost:${port}`);
+            } catch (e) {
+                console.error("Failed to generate REST SDK, skipping", e);
+            }
+        }
 
-        const sdkContent = sdk
-            .replaceAll("[AUTH_HEADER_NAME]", "Authorization")
-            .replaceAll("[ENDPOINT]", `http://localhost:${port}/graphql`);
-
-        let writeSdkOut = async () => {
-            await Bun.write(Bun.file(sdkout), sdkContent);
-            return sdkout;
-        };
-        if (overrideWriteOuts?.writeSdkOut) {
+        if (overrideWriteOuts?.writeGqlSdkOut) {
             writeSdkOut = async () => {
-                return await overrideWriteOuts.writeSdkOut!(sdkout, sdkContent);
+                return await overrideWriteOuts.writeGqlSdkOut!(sdkout, sdkContent);
+            };
+        } else {
+            writeSdkOut = async () => {
+                if (!sdkContent) return sdkout;
+                await Bun.write(Bun.file(sdkout), sdkContent);
+                return sdkout;
+            };
+        }
+
+        if (overrideWriteOuts?.writeOpenapiSdkOut) {
+            writeRestSdkOut = async () => {
+                return await overrideWriteOuts.writeOpenapiSdkOut!(
+                    restSdkOut,
+                    restSdkContent,
+                );
+            };
+        } else {
+            writeRestSdkOut = async () => {
+                if (!restSdkContent) return restSdkOut;
+                await Bun.write(Bun.file(restSdkOut), restSdkContent);
+                return restSdkOut;
             };
         }
 
@@ -275,18 +358,26 @@ export const initializeAndCompile = async (
             operationsDir,
             ctxFile,
             authFile,
-            schema,
+            gql,
+            openapi,
             gqlSchema,
             entrypoint,
             tsTypes,
             sdkContent,
-            writeSchemaOut,
+            restSdkContent,
+            resolversPath,
+            hasGraphQL,
+            hasREST,
+            writeGqlSchemaOut,
+            writeOpenapiSchemaOut,
             writeTypesOut,
             writeSdkOut,
+            writeRestSdkOut,
         };
     } catch (e) {
         console.error("Failed to generate schema, skipping", e);
-        await writeSchemaOut();
+        await writeGqlSchemaOut();
+        await writeOpenapiSchemaOut();
         console.error(
             `Written INVALID schema to ./.cobalt/schema.graphql, skipping sdk generation`,
         );
