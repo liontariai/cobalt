@@ -1,158 +1,8 @@
-import { describe, beforeAll, afterAll, beforeEach, test, expect } from "bun:test";
-import fs from "fs";
-import path from "path";
-import { initializeAndCompile } from "../../packages/dev/src/commands/shared";
-import { makeGraphQLHandler } from "../../packages/dev/src/util";
-import { createHandler } from "graphql-sse/lib/use/fetch";
-import { render, waitFor, act, findByTestId } from "@testing-library/react";
-import { Suspense, use, useMemo } from "react";
+import { describe, test, expect } from "bun:test";
+import { render, act } from "@testing-library/react";
+import { Suspense, use } from "react";
+import { makeHandlerFromDir } from "./compile-test-dir";
 import "./setup";
-
-const makeHandlerFromDir = async (dir: string, options?: { operationFilesGlob?: string; typeFilesGlob?: string }, appendOperationDir = true) => {
-    let ctxDir: string = dir;
-    let tries = 0;
-    const searchCtxDirs = [];
-    do {
-        if (await Bun.file(path.join(ctxDir, "ctx.ts")).exists()) {
-            break;
-        }
-        ctxDir = path.resolve(ctxDir, "..");
-        searchCtxDirs.push(ctxDir);
-        tries++;
-    } while (tries < 10);
-    if (!(await Bun.file(path.join(ctxDir, "ctx.ts")).exists())) {
-        console.error(`ctx.ts not found in: ${ctxDir}`, `Looked in: ${[dir, ...searchCtxDirs].join("\n\t")}`);
-        process.exit(1);
-    }
-
-    let { ctxFile, gqlSchema, writeSdkOut, writeSchemaOut, writeTypesOut } = await initializeAndCompile(
-        {
-            dir: appendOperationDir ? path.join(dir, "operations") : dir,
-            port: 4000,
-            pretty: true,
-            sdkOut: path.join(
-                ctxDir,
-                ".sdks",
-                `${path
-                    .join(dir, options?.operationFilesGlob?.replaceAll("/**/", "").replaceAll("*.ts", "") ?? "")
-                    .replace("./", "")
-                    .replaceAll(path.sep, ".")}.ts`.replaceAll("..", "."),
-            ),
-            ...options,
-            $$typesSymbol: "$$types",
-            onFileCollected: async (file, meta, fileType) => {
-                const typesDir = path.join(
-                    ctxDir,
-                    ".types",
-                    `${path
-                        .join(dir, options?.operationFilesGlob?.replaceAll("/**/", "").replaceAll("*.ts", "") ?? "")
-                        .replace("./", "")
-                        .replaceAll(path.sep, ".")}.$$types`.replaceAll("..", "."),
-                );
-                const relativeTypesDir = path.relative(path.dirname(file), typesDir);
-
-                if (
-                    ("type" in meta && meta.type.isUnion) ||
-                    ("isUnion" in meta &&
-                        meta.isUnion &&
-                        !meta.isInput &&
-                        !meta.possibleTypes.some((pt) => pt.isScalar || pt.isEnum) &&
-                        meta.isObject)
-                ) {
-                    const content = fs.readFileSync(file, "utf-8");
-                    let newContent = content;
-                    if (!content.includes(`import type { $$types } from`)) {
-                        newContent = `import type { $$types } from "${relativeTypesDir}";\n${content}`;
-                    }
-                    fs.writeFileSync(file, newContent);
-                }
-            },
-        },
-        undefined,
-        true,
-        {
-            writeSchemaOut: async (outpath: string, schema: string) => {
-                await Bun.write(
-                    path.join(
-                        ctxDir,
-                        ".schemas",
-                        `${path
-                            .join(dir, options?.operationFilesGlob?.replaceAll("/**/", "").replaceAll("*.ts", "") ?? "")
-                            .replace("./", "")
-                            .replaceAll(path.sep, ".")}.graphql`.replaceAll("..", "."),
-                    ),
-                    schema,
-                );
-                return outpath;
-            },
-            writeResolversOut: async (outpath: string, entrypoint: string) => {
-                const outfile = path.join(
-                    ctxDir,
-                    ".resolvers",
-                    `${path
-                        .join(dir, options?.operationFilesGlob?.replaceAll("/**/", "").replaceAll("*.ts", "") ?? "")
-                        .replace("./", "")
-                        .replaceAll(path.sep, ".")}.resolvers.ts`.replaceAll("..", "."),
-                );
-                await Bun.write(
-                    Bun.file(outfile),
-                    entrypoint.replace('"@cobalt27/runtime"', `"${Bun.resolveSync("@cobalt27/runtime", process.cwd())}"`),
-                );
-                return outfile;
-            },
-            writeTypesOut: async (outpath: string, tsTypes: Record<string, string>) => {
-                const basePath = path.join(
-                    ctxDir,
-                    ".types",
-                    `${path
-                        .join(dir, options?.operationFilesGlob?.replaceAll("/**/", "").replaceAll("*.ts", "") ?? "")
-                        .replace("./", "")
-                        .replaceAll(path.sep, ".")}.$$types`.replaceAll("..", "."),
-                );
-
-                for (const [fname, _fcontent] of Object.entries(tsTypes)) {
-                    let fcontent = _fcontent;
-                    if (fname === "index") {
-                        fcontent = `export namespace $$types { ${_fcontent} }`;
-                    }
-                    await Bun.write(Bun.file(path.join(basePath, `${fname}.ts`)), fcontent);
-                }
-                return basePath;
-            },
-        },
-    );
-    const ctx = require(ctxFile).default as CobaltCtxFactory;
-    const ctxFactory = async (req: Request): Promise<any> => ({
-        headers: req.headers,
-        ...(await ctx({
-            headers: req.headers as any,
-        })),
-    });
-    const graphqlHandler = makeGraphQLHandler(gqlSchema, ctxFactory as any);
-    const sse = createHandler({ schema: gqlSchema, context: ctxFactory as any });
-
-    await writeSdkOut();
-    await writeSchemaOut();
-    await writeTypesOut();
-
-    const configureSdkWithHandler = async (sdk: any) => {
-        if (!sdk?.init) return sdk;
-        sdk.init({
-            fetcher: async (init: string | URL | Request, options?: RequestInit) => {
-                if (!new Headers(options?.headers)?.get("accept")?.includes("text/event-stream")) {
-                    return await graphqlHandler(new Request(init as string, options));
-                }
-                return await sse(new Request(init as string, options));
-            },
-            sseFetchTransform: async (input: string, init: RequestInit) => {
-                return [input, init];
-            },
-        });
-        return sdk;
-    };
-
-    return configureSdkWithHandler;
-};
 
 describe("Basic", () => {
     describe("Scalars", () => {
@@ -2303,6 +2153,54 @@ describe("Edge Cases", () => {
 
             expect(results).toEqual(["Hello 0", "Hello 1", "Hello 2"]);
         });
+    });
+});
+
+describe("REST", () => {
+    test("GET, POST, nested query arg, and GraphQL coexistence via one SDK", async () => {
+        const configure = await makeHandlerFromDir("./tests/rest");
+        const sdk = (await import("./tests/.sdks/tests.rest")).default;
+        const restsdk = (await import("./tests/.sdks/tests.rest.rest")).default;
+        configure(sdk);
+        configure(restsdk);
+
+        const { users, created, searched, both: bothRest } = await restsdk((op) => ({
+            users: op.getUsers({ search: "foo", limit: 5 })(({ search, limit, items }) => ({
+                search,
+                limit,
+                items,
+            })),
+            created: op.postUsers({
+                data: { name: "Ada", email: "ada@example.com" },
+            })(({ id, name, email }) => ({ id, name, email })),
+            searched: op.getSearch({
+                filter: { name: "x", minAge: 30 },
+            })(({ name, minAge }) => ({ name, minAge })),
+            both: op.getBoth(({ restOnlyField, count }) => ({
+                restOnlyField,
+                count,
+            })),
+        }));
+        expect(users).toEqual({
+            search: "foo",
+            limit: 5,
+            items: ["a", "b"],
+        });
+        expect(created).toEqual({
+            id: "1",
+            name: "Ada",
+            email: "ada@example.com",
+        });
+        expect(searched).toEqual({
+            name: "x",
+            minAge: 30,
+        });
+        expect(bothRest).toEqual({
+            restOnlyField: "hello",
+            count: 3,
+        });
+
+        expect(await sdk.query.both).toBe("from-query");
     });
 });
 
