@@ -172,8 +172,30 @@ export const buildCommand = (program: Command) => {
                     "utf8",
                 ),
             ) as any;
-            if (tsconfig.compilerOptions) {
-                stripBaseUrlFromCompilerOptions(tsconfig.compilerOptions);
+            tsconfig.compilerOptions ??= {};
+            stripBaseUrlFromCompilerOptions(tsconfig.compilerOptions);
+
+            const rebaseFromCwd = (p: string) => {
+                if (path.isAbsolute(p)) return p;
+                const rel = path.relative(outDir, path.resolve(process.cwd(), p));
+                return rel.startsWith(".") ? rel : `./${rel}`;
+            };
+            if (typeof tsconfig.extends === "string" && tsconfig.extends.startsWith(".")) {
+                tsconfig.extends = rebaseFromCwd(tsconfig.extends);
+            }
+            if (tsconfig.compilerOptions.paths) {
+                tsconfig.compilerOptions.paths = Object.fromEntries(
+                    Object.entries(
+                        tsconfig.compilerOptions.paths as Record<string, string[]>,
+                    ).map(([alias, targets]) => [
+                        alias,
+                        targets.map((target) =>
+                            target.startsWith(".") || !target.startsWith("/")
+                                ? rebaseFromCwd(target)
+                                : target,
+                        ),
+                    ]),
+                );
             }
 
             if (usesCobaltAuth) {
@@ -366,72 +388,81 @@ export const buildCommand = (program: Command) => {
             writeFile(path.join(outDir, "cors.ts"), getServerCorsCode());
             writeFile(path.join(outDir, "sdk.ts"), getServerSdkCode());
 
-            await Bun.build({
-                entrypoints: [path.join(outDir, "cobalt.server.ts")],
-                outdir: outDir,
-                banner: "var self = globalThis;",
-                external: Object.keys(projectPackageJson.dependencies)
-                    .filter(
-                        (dep) =>
-                            ![
-                                // embed these dependencies
-                                "@cobalt27/auth",
-                            ].includes(dep),
-                    )
-                    .concat([
-                        ...(usesCobaltAuth
-                            ? [
-                                "@openauthjs/openauth",
-                                ".cobalt/auth/oauth",
-                                "@standard-schema/spec",
-                                "aws4fetch",
-                                "jose",
-                                "zenstack",
-                                "@electric-sql/pglite",
-                                "@prisma/client",
-                                "@zenstackhq/runtime",
-                                "@zenstackhq/sdk",
-                                "pglite-prisma-adapter",
-                                "prisma",
-                            ].concat(
-                                Object.keys(
-                                    require(
-                                        Bun.resolveSync(
-                                            "@cobalt27/auth/package.json",
-                                            process.cwd(),
-                                        ),
-                                    ).dependencies,
-                                ),
-                            )
-                            : []),
-                        "@cobalt27/generate",
-                        "dotenv",
-                        "graphql",
-                        "graphql-sse",
-                        "@graphql-tools/schema",
-                        "hono",
-                        "hono/tiny",
-                        "zod",
-                    ]),
-                packages: "bundle",
-                tsconfig,
-                target: "bun",
-                // minify: true,
-                sourcemap: "external",
-            }).then((output) => {
-                // write "#!/usr/bin/env bun" to the top of the file
-                const file = path.join(output.outputs[0].path);
-                const content = fs.readFileSync(file, "utf8");
-                fs.writeFileSync(file, "#!/usr/bin/env bun\n" + content);
-            });
+            const buildTsconfigPath = path.join(
+                outDir,
+                "tsconfig.cobalt-build.json",
+            );
+            writeFile(buildTsconfigPath, JSON.stringify(tsconfig, null, 2));
 
-            removeFile(path.join(outDir, "schema.graphql"));
-            removeFile(path.join(outDir, "cobalt.server.ts"));
-            removeFile(path.join(outDir, "util.ts"));
-            removeFile(path.join(outDir, "cors.ts"));
-            removeFile(path.join(outDir, "sdk.ts"));
-            removeFile(path.join(outDir, "cobalt-auth-sdk.ts"));
-            removeFile(path.join(outDir, "cobalt-auth-compiled.ts"));
+            try {
+                await Bun.build({
+                    entrypoints: [path.join(outDir, "cobalt.server.ts")],
+                    outdir: outDir,
+                    banner: "var self = globalThis;",
+                    external: Object.keys(projectPackageJson.dependencies ?? {})
+                        .filter(
+                            (dep) =>
+                                ![
+                                    // embed these dependencies
+                                    "@cobalt27/auth",
+                                ].includes(dep),
+                        )
+                        .concat([
+                            ...(usesCobaltAuth
+                                ? [
+                                    "@openauthjs/openauth",
+                                    ".cobalt/auth/oauth",
+                                    "@standard-schema/spec",
+                                    "aws4fetch",
+                                    "jose",
+                                    "zenstack",
+                                    "@electric-sql/pglite",
+                                    "@prisma/client",
+                                    "@zenstackhq/runtime",
+                                    "@zenstackhq/sdk",
+                                    "pglite-prisma-adapter",
+                                    "prisma",
+                                ].concat(
+                                    Object.keys(
+                                        require(
+                                            Bun.resolveSync(
+                                                "@cobalt27/auth/package.json",
+                                                process.cwd(),
+                                            ),
+                                        ).dependencies,
+                                    ),
+                                )
+                                : []),
+                            "@cobalt27/generate",
+                            "dotenv",
+                            "graphql",
+                            "graphql-sse",
+                            "@graphql-tools/schema",
+                            "hono",
+                            "hono/tiny",
+                            "zod",
+                        ]),
+                    packages: "bundle",
+                    tsconfig: buildTsconfigPath,
+                    target: "bun",
+                    // minify: true,
+                    sourcemap: "external",
+                }).then((output) => {
+                    // write "#!/usr/bin/env bun" to the top of the file
+                    const file = path.join(output.outputs[0].path);
+                    const content = fs.readFileSync(file, "utf8");
+                    fs.writeFileSync(file, "#!/usr/bin/env bun\n" + content);
+                });
+            } finally {
+                removeFile(buildTsconfigPath);
+                removeFile(path.join(outDir, "schema.graphql"));
+                removeFile(path.join(outDir, "cobalt.server.ts"));
+                removeFile(path.join(outDir, "util.ts"));
+                removeFile(path.join(outDir, "cors.ts"));
+                removeFile(path.join(outDir, "sdk.ts"));
+                removeFile(path.join(outDir, "cobalt-auth-sdk.ts"));
+                removeFile(path.join(outDir, "cobalt-auth-compiled.ts"));
+            }
 
             if (options.docker) {
                 // Create package.json for production
