@@ -615,4 +615,42 @@ describe("REST", () => {
         );
         expect(badToken?.status).toBe(401);
     });
+
+    test("supports Samarium 0.32 dot-notation shortcuts on generated REST SDK", async () => {
+        const { configureSdk } = await compileRestDir("./tests/rest");
+        const rest = (await import("./tests/.sdks/tests.rest.rest")).default;
+        configureSdk(rest);
+
+        const users = await rest.getUsers({ search: "ada", limit: 5 })(
+            ({ search, limit, items }) => ({ search, limit, items }),
+        );
+        expect(users).toEqual({
+            search: "ada",
+            limit: 5,
+            items: ["a", "b"],
+        });
+
+        const created = await rest.postUsers({
+            data: { name: "Ada", email: "ada@example.com" },
+        })(({ id, name, email }) => ({ id, name, email }));
+        expect(created).toEqual({
+            id: "1",
+            name: "Ada",
+            email: "ada@example.com",
+        });
+
+        const both = await rest.getBoth(({ restOnlyField, count }) => ({
+            restOnlyField,
+            count,
+        }));
+        expect(both).toEqual({
+            restOnlyField: "hello",
+            count: 3,
+        });
+
+        expect(await rest.getStatus({ status: "GREEN" })).toBe("GREEN");
+        const when = await rest.getWhen;
+        expect(when).toBeInstanceOf(Date);
+        expect(when.toISOString()).toBe("2020-01-01T00:00:00.000Z");
+    });
 });
