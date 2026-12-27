@@ -1,7 +1,11 @@
 import { describe, test, expect } from "bun:test";
 import fs from "fs";
+import path from "path";
+import tar from "tar-stream";
 import { createRestHandler, makeRESTResolverFn } from "@cobalt27/runtime";
 import { OpenAPIGenerator, Flavors } from "@samarium.sdk/make";
+import { initializeAndCompile } from "../../packages/dev/src/commands/shared";
+import { buildSdkTarball } from "../../packages/dev/src/sdk";
 import { compileRestDir } from "./compile-test-dir";
 import "./setup";
 
@@ -125,19 +129,19 @@ const assertValidOpenAPI31 = (doc: {
 describe("REST", () => {
     test("GET maps query params and POST maps JSON body", async () => {
         const { configureSdk, openapi } = await compileRestDir("./tests/rest");
-        const sdk = (await import("./tests/.sdks/tests.rest.rest")).default;
+        const sdk = (await import("./tests/.sdks/tests.rest")).default;
         configureSdk(sdk);
 
-        const { users, created } = await sdk((op) => ({
-            users: op.getUsers({ search: "ada", limit: 5 })(({ search, limit, items }) => ({
+        const users = await sdk.getUsers({ search: "ada", limit: 5 })(
+            ({ search, limit, items }) => ({
                 search,
                 limit,
                 items,
-            })),
-            created: op.postUsers({
-                data: { name: "Ada", email: "ada@example.com" },
-            })(({ id, name, email }) => ({ id, name, email })),
-        }));
+            }),
+        );
+        const created = await sdk.postUsers({
+            data: { name: "Ada", email: "ada@example.com" },
+        })(({ id, name, email }) => ({ id, name, email }));
         expect(users).toEqual({
             search: "ada",
             limit: 5,
@@ -156,14 +160,14 @@ describe("REST", () => {
 
     test("GET flat object args use deepObject query params", async () => {
         const { configureSdk, restApp } = await compileRestDir("./tests/rest");
-        const sdk = (await import("./tests/.sdks/tests.rest.rest")).default;
+        const sdk = (await import("./tests/.sdks/tests.rest")).default;
         configureSdk(sdk);
 
-        const { searched } = await sdk((op) => ({
-            searched: op.getSearch({ filter: { name: "Ada", minAge: 30 } })(({ name, minAge }) => ({
-                name,
-                minAge,
-            })),
+        const searched = await sdk.getSearch({
+            filter: { name: "Ada", minAge: 30 },
+        })(({ name, minAge }) => ({
+            name,
+            minAge,
         }));
         expect(searched).toEqual({
             name: "Ada",
@@ -200,20 +204,16 @@ describe("REST", () => {
     test("Query + GET coexist and REST-only types stay out of GraphQL", async () => {
         const { configureSdk, schema, openapi } = await compileRestDir("./tests/rest");
         const sdk = (await import("./tests/.sdks/tests.rest")).default;
-        const rest = (await import("./tests/.sdks/tests.rest.rest")).default;
         configureSdk(sdk);
-        configureSdk(rest);
 
         expect(schema).toContain("type Query");
         expect(schema).toContain("both:");
         expect(schema).not.toContain("restOnlyField");
         expect(openapi?.paths["/both"]?.get).toBeTruthy();
 
-        const { both } = await rest((op) => ({
-            both: op.getBoth(({ restOnlyField, count }) => ({
-                restOnlyField,
-                count,
-            })),
+        const both = await sdk.getBoth(({ restOnlyField, count }) => ({
+            restOnlyField,
+            count,
         }));
         expect(both).toEqual({
             restOnlyField: "hello",
@@ -616,12 +616,12 @@ describe("REST", () => {
         expect(badToken?.status).toBe(401);
     });
 
-    test("supports Samarium 0.32 dot-notation shortcuts on generated REST SDK", async () => {
+    test("supports Samarium 0.32 dot-notation shortcuts on combined SDK entry", async () => {
         const { configureSdk } = await compileRestDir("./tests/rest");
-        const rest = (await import("./tests/.sdks/tests.rest.rest")).default;
-        configureSdk(rest);
+        const sdk = (await import("./tests/.sdks/tests.rest")).default;
+        configureSdk(sdk);
 
-        const users = await rest.getUsers({ search: "ada", limit: 5 })(
+        const users = await sdk.getUsers({ search: "ada", limit: 5 })(
             ({ search, limit, items }) => ({ search, limit, items }),
         );
         expect(users).toEqual({
@@ -630,7 +630,7 @@ describe("REST", () => {
             items: ["a", "b"],
         });
 
-        const created = await rest.postUsers({
+        const created = await sdk.postUsers({
             data: { name: "Ada", email: "ada@example.com" },
         })(({ id, name, email }) => ({ id, name, email }));
         expect(created).toEqual({
@@ -639,7 +639,7 @@ describe("REST", () => {
             email: "ada@example.com",
         });
 
-        const both = await rest.getBoth(({ restOnlyField, count }) => ({
+        const both = await sdk.getBoth(({ restOnlyField, count }) => ({
             restOnlyField,
             count,
         }));
@@ -648,9 +648,245 @@ describe("REST", () => {
             count: 3,
         });
 
-        expect(await rest.getStatus({ status: "GREEN" })).toBe("GREEN");
-        const when = await rest.getWhen;
+        expect(await sdk.getStatus({ status: "GREEN" })).toBe("GREEN");
+        const when = await sdk.getWhen;
         expect(when).toBeInstanceOf(Date);
         expect(when.toISOString()).toBe("2020-01-01T00:00:00.000Z");
+
+        // GraphQL query + REST batch callback both work through the same import
+        expect(await sdk.query.both).toBe("from-query");
+        const batched = await sdk.rest((op) => ({
+            status: op.getStatus({ status: "BLUE" }),
+        }));
+        expect(batched.status).toBe("BLUE");
+    });
+
+    test("writes REST-only and GraphQL-only SDKs directly at sdkOut", async () => {
+        const tmpBase = `/tmp/cobalt-sdk-modes-${Date.now()}`;
+        const restOnlyDir = path.join(tmpBase, "rest-only");
+        const gqlOnlyDir = path.join(tmpBase, "gql-only");
+        fs.mkdirSync(path.join(restOnlyDir, "operations"), { recursive: true });
+        fs.mkdirSync(path.join(gqlOnlyDir, "operations"), { recursive: true });
+
+        try {
+            const tsconfig = JSON.stringify({
+                compilerOptions: {
+                    strict: true,
+                    target: "ESNext",
+                    module: "ESNext",
+                    moduleResolution: "bundler",
+                },
+            });
+            fs.writeFileSync(path.join(restOnlyDir, "tsconfig.json"), tsconfig);
+            fs.writeFileSync(path.join(gqlOnlyDir, "tsconfig.json"), tsconfig);
+            fs.writeFileSync(
+                path.join(restOnlyDir, "ctx.ts"),
+                `export default async () => ({});\n`,
+            );
+            fs.writeFileSync(
+                path.join(restOnlyDir, "operations/ping.ts"),
+                `export function GET(name?: string) { return { pong: name ?? "ok" }; }\n`,
+            );
+            fs.writeFileSync(
+                path.join(gqlOnlyDir, "ctx.ts"),
+                `export default async () => ({});\n`,
+            );
+            fs.writeFileSync(
+                path.join(gqlOnlyDir, "operations/hello.ts"),
+                `export function Query() { return "hi"; }\n`,
+            );
+
+            const restSdkOut = path.join(restOnlyDir, "sdk.ts");
+            const restCompiled = await initializeAndCompile(
+                {
+                    dir: path.join(restOnlyDir, "operations"),
+                    port: 4000,
+                    pretty: false,
+                    sdkOut: restSdkOut,
+                },
+                undefined,
+                true,
+                {
+                    writeResolversOut: async (_p, entrypoint) => {
+                        const out = path.join(restOnlyDir, "resolvers.ts");
+                        await Bun.write(
+                            out,
+                            entrypoint.replace(
+                                '"@cobalt27/runtime"',
+                                `"${Bun.resolveSync("@cobalt27/runtime", process.cwd())}"`,
+                            ),
+                        );
+                        return out;
+                    },
+                },
+            );
+            await Promise.all([
+                restCompiled.writeSdkOut(),
+                restCompiled.writeRestSdkOut(),
+            ]);
+
+            expect(fs.existsSync(restSdkOut)).toBe(true);
+            expect(fs.existsSync(path.join(restOnlyDir, "sdk.graphql.ts"))).toBe(false);
+            expect(fs.existsSync(path.join(restOnlyDir, "sdk.rest.ts"))).toBe(false);
+            const restOnlySdk = (await import(restSdkOut)).default;
+            const restOnlyApp = require(restCompiled.resolversPath).createRestApp(
+                async (req: Request) => ({ headers: req.headers }),
+            );
+            restOnlySdk.init({
+                fetcher: async (input: string | URL | Request, init?: RequestInit) => {
+                    const url =
+                        typeof input === "string"
+                            ? input
+                            : input instanceof URL
+                              ? input.href
+                              : input.url;
+                    return (await restOnlyApp.fetch(new Request(url, init)))!;
+                },
+            });
+            const pong = await restOnlySdk.getPing({ name: "cobalt" })(
+                ({ pong }: { pong: string }) => ({ pong }),
+            );
+            expect(pong).toEqual({ pong: "cobalt" });
+
+            const gqlSdkOut = path.join(gqlOnlyDir, "sdk.ts");
+            const gqlCompiled = await initializeAndCompile(
+                {
+                    dir: path.join(gqlOnlyDir, "operations"),
+                    port: 4000,
+                    pretty: false,
+                    sdkOut: gqlSdkOut,
+                },
+                undefined,
+                true,
+                {
+                    writeResolversOut: async (_p, entrypoint) => {
+                        const out = path.join(gqlOnlyDir, "resolvers.ts");
+                        await Bun.write(
+                            out,
+                            entrypoint.replace(
+                                '"@cobalt27/runtime"',
+                                `"${Bun.resolveSync("@cobalt27/runtime", process.cwd())}"`,
+                            ),
+                        );
+                        return out;
+                    },
+                },
+            );
+            await Promise.all([
+                gqlCompiled.writeSdkOut(),
+                gqlCompiled.writeRestSdkOut(),
+            ]);
+
+            expect(fs.existsSync(gqlSdkOut)).toBe(true);
+            expect(fs.existsSync(path.join(gqlOnlyDir, "sdk.graphql.ts"))).toBe(false);
+            expect(fs.existsSync(path.join(gqlOnlyDir, "sdk.rest.ts"))).toBe(false);
+            expect(fs.readFileSync(gqlSdkOut, "utf8")).not.toContain("./sdk.graphql");
+        } finally {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+        }
+    });
+
+    test("/cobalt/sdk tarball bundles combined GraphQL+REST and REST-only SDKs", async () => {
+        const unpackTarGz = async (resp: Response, destDir: string) => {
+            const gz = new Uint8Array(await resp.arrayBuffer());
+            const tarBytes = Bun.gunzipSync(gz);
+            const extract = tar.extract();
+            const entries: string[] = [];
+
+            await new Promise<void>((resolve, reject) => {
+                extract.on("entry", (header, stream, next) => {
+                    entries.push(header.name);
+                    const chunks: Buffer[] = [];
+                    stream.on("data", (c: unknown) =>
+                        chunks.push(Buffer.from(c as Uint8Array)),
+                    );
+                    stream.on("end", () => {
+                        const outPath = path.join(destDir, header.name);
+                        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+                        fs.writeFileSync(outPath, Buffer.concat(chunks));
+                        next();
+                    });
+                    stream.on("error", reject);
+                });
+                extract.on("finish", resolve);
+                extract.on("error", reject);
+                extract.end(Buffer.from(tarBytes));
+            });
+
+            return entries;
+        };
+
+        const { gqlSchema, openapi, configureSdk } = await compileRestDir("./tests/rest");
+        const tmpBase = `/tmp/cobalt-sdk-tarball-${Date.now()}`;
+        const hybridDir = path.join(tmpBase, "hybrid");
+        const restOnlyDir = path.join(tmpBase, "rest-only");
+
+        try {
+            // Hybrid tarball (GraphQL + REST)
+            const hybridResp = await buildSdkTarball({
+                gqlSchema,
+                openapi,
+                origin: "http://localhost:4000",
+            });
+            expect(hybridResp.status).toBe(200);
+            expect(hybridResp.headers.get("content-type")).toBe("application/gzip");
+
+            const hybridEntries = await unpackTarGz(hybridResp, hybridDir);
+            expect(hybridEntries).toEqual(
+                expect.arrayContaining([
+                    "package/package.json",
+                    "package/index.js",
+                    "package/index.d.ts",
+                    "package/sdk.graphql.js",
+                    "package/sdk.graphql.d.ts",
+                    "package/sdk.rest.js",
+                    "package/sdk.rest.d.ts",
+                    "package/tsconfig.json",
+                ]),
+            );
+
+            const hybridSdk = (
+                await import(path.join(hybridDir, "package/index.js"))
+            ).default;
+            await configureSdk(hybridSdk);
+
+            expect(await hybridSdk.query.both).toBe("from-query");
+            const users = await hybridSdk.getUsers({ search: "ada", limit: 3 })(
+                ({ search, limit, items }: any) => ({ search, limit, items }),
+            );
+            expect(users).toEqual({
+                search: "ada",
+                limit: 3,
+                items: ["a", "b"],
+            });
+            expect(await hybridSdk.getStatus({ status: "RED" })).toBe("RED");
+
+            // REST-only tarball (no GraphQL)
+            const restResp = await buildSdkTarball({
+                openapi,
+                origin: "http://localhost:4000",
+            });
+            expect(restResp.status).toBe(200);
+
+            const restEntries = await unpackTarGz(restResp, restOnlyDir);
+            expect(restEntries).toEqual(
+                expect.arrayContaining([
+                    "package/package.json",
+                    "package/index.js",
+                    "package/index.d.ts",
+                    "package/tsconfig.json",
+                ]),
+            );
+            expect(restEntries).not.toContain("package/sdk.graphql.js");
+            expect(restEntries).not.toContain("package/sdk.rest.js");
+
+            const restOnlySdk = (
+                await import(path.join(restOnlyDir, "package/index.js"))
+            ).default;
+            await configureSdk(restOnlySdk);
+            expect(await restOnlySdk.getStatus({ status: "GREEN" })).toBe("GREEN");
+        } finally {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+        }
     });
 });

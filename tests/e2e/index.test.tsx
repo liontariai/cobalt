@@ -2160,26 +2160,24 @@ describe("REST", () => {
     test("GET, POST, nested query arg, and GraphQL coexistence via one SDK", async () => {
         const configure = await makeHandlerFromDir("./tests/rest");
         const sdk = (await import("./tests/.sdks/tests.rest")).default;
-        const restsdk = (await import("./tests/.sdks/tests.rest.rest")).default;
         configure(sdk);
-        configure(restsdk);
 
-        const { users, created, searched, both: bothRest } = await restsdk((op) => ({
-            users: op.getUsers({ search: "foo", limit: 5 })(({ search, limit, items }) => ({
+        const users = await sdk.getUsers({ search: "foo", limit: 5 })(
+            ({ search, limit, items }) => ({
                 search,
                 limit,
                 items,
-            })),
-            created: op.postUsers({
-                data: { name: "Ada", email: "ada@example.com" },
-            })(({ id, name, email }) => ({ id, name, email })),
-            searched: op.getSearch({
-                filter: { name: "x", minAge: 30 },
-            })(({ name, minAge }) => ({ name, minAge })),
-            both: op.getBoth(({ restOnlyField, count }) => ({
-                restOnlyField,
-                count,
-            })),
+            }),
+        );
+        const created = await sdk.postUsers({
+            data: { name: "Ada", email: "ada@example.com" },
+        })(({ id, name, email }) => ({ id, name, email }));
+        const searched = await sdk.getSearch({
+            filter: { name: "x", minAge: 30 },
+        })(({ name, minAge }) => ({ name, minAge }));
+        const bothRest = await sdk.getBoth(({ restOnlyField, count }) => ({
+            restOnlyField,
+            count,
         }));
         expect(users).toEqual({
             search: "foo",
