@@ -20,12 +20,20 @@ import server_code_as_string from "../server.ts" with { type: "text" };
 import server_util_code_as_string from "../util.ts" with { type: "text" };
 
 declare const __COBALT_CORS_SOURCE__: string | undefined;
+declare const __COBALT_SDK_SOURCE__: string | undefined;
 
 const getServerCorsCode = () => {
     if (typeof __COBALT_CORS_SOURCE__ === "string") {
         return __COBALT_CORS_SOURCE__;
     }
     return fs.readFileSync(path.resolve(import.meta.dir, "../cors.ts"), "utf8");
+};
+
+const getServerSdkCode = () => {
+    if (typeof __COBALT_SDK_SOURCE__ === "string") {
+        return __COBALT_SDK_SOURCE__;
+    }
+    return fs.readFileSync(path.resolve(import.meta.dir, "../sdk.ts"), "utf8");
 };
 
 type CobaltAuthConfig = import("@cobalt27/auth").CobaltAuthConfig;
@@ -119,6 +127,12 @@ export const buildCommand = (program: Command) => {
                     hasGraphQL
                         ? `import schema from "./schema.graphql" with { type: "text" }; let _schema = schema;`
                         : `let _schema: string | undefined = undefined;`,
+                )
+                .replace(
+                    "let _openapi: Record<string, unknown> | undefined;",
+                    openapi
+                        ? `import openapi from "./schema.openapi.json"; let _openapi: Record<string, unknown> | undefined = openapi;`
+                        : `let _openapi: Record<string, unknown> | undefined = undefined;`,
                 )
                 .replace(
                     "let _hasGraphQL: boolean | undefined;",
@@ -350,6 +364,7 @@ export const buildCommand = (program: Command) => {
             writeFile(path.join(outDir, "cobalt.server.ts"), serverCodePatched);
             writeFile(path.join(outDir, "util.ts"), server_util_code_as_string);
             writeFile(path.join(outDir, "cors.ts"), getServerCorsCode());
+            writeFile(path.join(outDir, "sdk.ts"), getServerSdkCode());
 
             await Bun.build({
                 entrypoints: [path.join(outDir, "cobalt.server.ts")],
@@ -414,6 +429,7 @@ export const buildCommand = (program: Command) => {
             removeFile(path.join(outDir, "cobalt.server.ts"));
             removeFile(path.join(outDir, "util.ts"));
             removeFile(path.join(outDir, "cors.ts"));
+            removeFile(path.join(outDir, "sdk.ts"));
             removeFile(path.join(outDir, "cobalt-auth-sdk.ts"));
             removeFile(path.join(outDir, "cobalt-auth-compiled.ts"));
 

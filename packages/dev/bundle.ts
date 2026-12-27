@@ -6,6 +6,10 @@ const corsSource = fs.readFileSync(
     path.join(import.meta.dir, "src/cors.ts"),
     "utf8",
 );
+const sdkSource = fs.readFileSync(
+    path.join(import.meta.dir, "src/sdk.ts"),
+    "utf8",
+);
 
 // esm output
 await build({
@@ -17,6 +21,7 @@ await build({
     ]),
     define: {
         __COBALT_CORS_SOURCE__: JSON.stringify(corsSource),
+        __COBALT_SDK_SOURCE__: JSON.stringify(sdkSource),
     },
     outdir: "./dist/esm",
     format: "esm",

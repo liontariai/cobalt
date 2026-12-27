@@ -14,6 +14,7 @@ import type {
     TypeMeta,
 } from "@cobalt27/generate/src/collector/types";
 import type { OpenAPISchema } from "@cobalt27/generate/src/schema/openapi";
+import { createCombinedSdkEntry } from "../sdk";
 
 const cwd = process.cwd();
 
@@ -251,7 +252,9 @@ export const initializeAndCompile = async (
 
     const port = options.port || 4000;
     const sdkout = options.sdkOut ?? resolve("./.cobalt/sdk.ts", false)!;
+    const gqlSdkOut = sdkout.replace(/\.ts$/, ".graphql.ts");
     const restSdkOut = sdkout.replace(/\.ts$/, ".rest.ts");
+    const sdkBaseName = path.basename(sdkout, ".ts");
 
     let gqlSchema;
     let sdkContent = "";
@@ -327,14 +330,36 @@ export const initializeAndCompile = async (
             }
         }
 
+        const isHybridSdk = Boolean(sdkContent && restSdkContent);
+
         if (overrideWriteOuts?.writeGqlSdkOut) {
             writeSdkOut = async () => {
-                return await overrideWriteOuts.writeGqlSdkOut!(sdkout, sdkContent);
+                return await overrideWriteOuts.writeGqlSdkOut!(
+                    sdkout,
+                    sdkContent,
+                );
             };
         } else {
             writeSdkOut = async () => {
-                if (!sdkContent) return sdkout;
-                await Bun.write(Bun.file(sdkout), sdkContent);
+                if (isHybridSdk) {
+                    const combinedEntry = createCombinedSdkEntry(
+                        `./${sdkBaseName}.graphql`,
+                        `./${sdkBaseName}.rest`,
+                    );
+                    await Promise.all([
+                        Bun.write(Bun.file(gqlSdkOut), sdkContent),
+                        Bun.write(Bun.file(sdkout), combinedEntry),
+                    ]);
+                    return sdkout;
+                }
+                if (sdkContent) {
+                    await Bun.write(Bun.file(sdkout), sdkContent);
+                    return sdkout;
+                }
+                if (restSdkContent) {
+                    await Bun.write(Bun.file(sdkout), restSdkContent);
+                    return sdkout;
+                }
                 return sdkout;
             };
         }
@@ -348,7 +373,7 @@ export const initializeAndCompile = async (
             };
         } else {
             writeRestSdkOut = async () => {
-                if (!restSdkContent) return restSdkOut;
+                if (!isHybridSdk) return restSdkOut;
                 await Bun.write(Bun.file(restSdkOut), restSdkContent);
                 return restSdkOut;
             };
