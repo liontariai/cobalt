@@ -1,7 +1,7 @@
 import { motion } from "framer-motion";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 
-import type { TodoWithBy } from "sdk";
+import type { TodoChange, TodoWithBy } from "sdk";
 import { updateTodo, deleteTodo } from "./route";
 
 export const TodoItem = ({
@@ -9,7 +9,7 @@ export const TodoItem = ({
     mutateTodos,
     animate = true,
 }: {
-    todo: TodoWithBy;
+    todo: TodoWithBy | TodoChange;
     mutateTodos: () => void;
     animate?: boolean;
 }) => {

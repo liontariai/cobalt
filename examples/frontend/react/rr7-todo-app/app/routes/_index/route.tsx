@@ -1,5 +1,5 @@
-import sdk, { _, type TodoWithBy } from "sdk";
-import { useMemo, useState } from "react";
+import sdk, { _, type TodoChange } from "sdk";
+import { useRef, useState } from "react";
 import { TodoInput } from "@/routes/_index/TodoInput";
 import { TodoItem } from "@/routes/_index/TodoItem";
 import { useAsyncIterable } from "@/hooks/useAsyncGen";
@@ -11,12 +11,14 @@ export const createTodo = sdk.mutation.createOneTodo(_)().$lazy;
 export const updateTodo = sdk.mutation.updateOneTodo(_)().$lazy;
 export const deleteTodo = sdk.mutation.deleteOneTodo(_)().$lazy;
 
-export const streamTodos = sdk.subscription.streamTodos(_)().$lazy;
+export const streamTodos = sdk.subscription.streamTodos().$lazy;
 
 export default function Index() {
     const [searchText, setSearchText] = useState("");
     const [todoText, setTodoText] = useState("");
     const [showError, setShowError] = useState(false);
+    const searchTextRef = useRef(searchText);
+    searchTextRef.current = searchText;
 
     const { data: todos, mutate: mutateTodos } = useSWR(
         ["todos", searchText],
@@ -43,18 +45,32 @@ export default function Index() {
             .then(() => mutateTodos());
     };
 
-    const [streamedTodos, setStreamedTodos] = useState<TodoWithBy[]>([]);
     useAsyncIterable(
-        async () => await streamTodos({ where: {} }),
-        (todo) => {
-            setStreamedTodos((t) => [...t, todo]);
+        async () => await streamTodos(),
+        (change: TodoChange) => {
+            void mutateTodos(
+                (current) => {
+                    const list = current ?? [];
+                    if (change.type === "deleted") {
+                        return list.filter((item) => item.id !== change.id);
+                    }
+                    const visible =
+                        !searchTextRef.current ||
+                        change.text.includes(searchTextRef.current);
+                    if (!visible) {
+                        return list.filter((item) => item.id !== change.id);
+                    }
+                    if (list.some((item) => item.id === change.id)) {
+                        return list.map((item) =>
+                            item.id === change.id ? change : item,
+                        );
+                    }
+                    return [...list, change];
+                },
+                { revalidate: false },
+            );
         },
-        () => { },
-    );
-
-    const allTodos = useMemo(
-        () => [...(todos ?? []), ...streamedTodos],
-        [todos, streamedTodos],
+        () => {},
     );
 
     return (
@@ -79,7 +95,7 @@ export default function Index() {
                     setShowError={setShowError}
                 />
                 <ul className="space-y-4">
-                    {allTodos
+                    {todos
                         ?.sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1))
                         ?.sort((a, b) =>
                             a.completed ? 1 : b.completed ? -1 : 0,
