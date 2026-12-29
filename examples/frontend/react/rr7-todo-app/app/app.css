@@ -6,11 +6,23 @@
     "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
 }
 
+html {
+  color-scheme: light dark;
+}
+
 html,
 body {
-  @apply bg-white dark:bg-gray-950;
+  @apply bg-white text-gray-900 dark:bg-gray-950 dark:text-gray-100;
+}
 
-  @media (prefers-color-scheme: dark) {
-    color-scheme: dark;
+:root {
+  --todo-item-bg: rgb(255, 255, 255);
+  --todo-item-fg: rgb(17, 24, 39);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --todo-item-bg: rgb(31, 41, 55);
+    --todo-item-fg: rgb(243, 244, 246);
   }
 }

@@ -58,15 +58,15 @@ export default function Index() {
     );
 
     return (
-        <div className="relative min-h-screen bg-gradient-to-r from-blue-400 to-purple-500 flex items-center justify-center p-4">
+        <div className="relative min-h-screen bg-gradient-to-r from-blue-400 to-purple-500 dark:from-blue-950 dark:to-purple-950 flex items-center justify-center p-4">
             <Link
                 to="/logout"
-                className="absolute top-4 right-4 text-black text-sm rounded-md p-2 bg-white/80 hover:bg-red-600 hover:text-white transition-colors duration-300"
+                className="absolute top-4 right-4 text-black dark:text-gray-100 text-sm rounded-md p-2 bg-white/80 dark:bg-gray-800/80 hover:bg-red-600 hover:text-white transition-colors duration-300"
             >
                 Logout
             </Link>
-            <div className="bg-white rounded-lg shadow-xl p-8 w-full max-w-2xl">
-                <h1 className="text-4xl font-bold mb-8 text-center text-gray-800">
+            <div className="bg-white dark:bg-gray-900 rounded-lg shadow-xl p-8 w-full max-w-2xl">
+                <h1 className="text-4xl font-bold mb-8 text-center text-gray-800 dark:text-gray-100">
                     Beautiful Todo App
                 </h1>
                 <TodoInput
