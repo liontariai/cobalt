@@ -1,24 +1,14 @@
-import { Prisma } from "../../prisma/generated/client/client";
-
-/**
- *  Get all todos
- * @param where - The where clause to filter the todos
- * @returns The todos
- */
-export async function* Subscription(where: Prisma.TodoWhereInput) {
+export async function* Subscription() {
     const { pubsub } = $$ctx(this);
-    const {
-        token: {
-            subject: {
-                properties: { email },
-            },
-        },
-    } = $$auth(this);
+    const { token } = $$auth(this);
+    const email = token?.subject?.properties?.email;
 
-    for await (const todo of await pubsub.todos.asyncIterator("todos")) {
+    for await (const change of await pubsub.todos.asyncIterator("todos")) {
+        const { todo } = change;
         // only stream todos from other users
         if (todo.ownerId !== email) {
             yield {
+                type: change.type,
                 id: todo.id,
                 text: todo.text,
                 completed: todo.completed,
@@ -28,3 +18,5 @@ export async function* Subscription(where: Prisma.TodoWhereInput) {
         }
     }
 }
+
+export const __typename = "TodoChange";

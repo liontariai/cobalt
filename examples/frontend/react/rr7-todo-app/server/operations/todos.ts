@@ -9,20 +9,11 @@ export async function Query(
     where?: Omit<Prisma.TodoWhereInput, "AND" | "OR" | "NOT" | "ownerId">,
 ) {
     const { prisma } = $$ctx(this);
-    const {
-        token: {
-            subject: {
-                properties: { email },
-            },
-        },
-    } = $$auth(this);
+    $$auth(this);
 
     return (
         await prisma.todo.findMany({
-            where: {
-                ...where,
-                ownerId: email,
-            },
+            where,
         })
     ).map((todo) => ({
         id: todo.id,
