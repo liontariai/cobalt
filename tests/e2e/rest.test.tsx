@@ -1557,6 +1557,41 @@ describe("REST", () => {
                 properties: { name: { type: "string" } },
                 required: ["name"],
             });
+
+            // Unannotated async `new Response(...)` infers Response + Content-Type when tsconfig uses `lib: ["DOM", "ES2022"]` & `moduleResolution: "bundler"`
+            const inferredDir = path.join(tmpBase, "rest-inferred-response");
+            fs.mkdirSync(path.join(inferredDir, "operations"), {
+                recursive: true,
+            });
+            fs.writeFileSync(
+                path.join(inferredDir, "tsconfig.json"),
+                JSON.stringify({
+                    compilerOptions: {
+                        lib: ["DOM", "DOM.Iterable", "ES2022"],
+                        target: "ES2022",
+                        module: "ES2022",
+                        moduleResolution: "bundler",
+                        jsx: "react-jsx",
+                        strict: true,
+                    },
+                }),
+            );
+            fs.writeFileSync(
+                path.join(inferredDir, "ctx.ts"),
+                `export default async () => ({});\n`,
+            );
+            fs.writeFileSync(
+                path.join(inferredDir, "operations/export.ts"),
+                `export async function GET() {\n    return new Response("a,b\\n1,2\\n", {\n        headers: { "Content-Type": "text/csv; charset=utf-8" },\n    });\n}\n`,
+            );
+            const inferredRes = await gen.generate(
+                path.join(inferredDir, "operations"),
+            );
+            expect(
+                (inferredRes.openapi?.paths["/export"]?.get as any)?.responses?.[
+                    "200"
+                ]?.content?.["text/csv"]?.schema,
+            ).toEqual({ type: "string" });
         } finally {
             fs.rmSync(tmpBase, { recursive: true, force: true });
         }
