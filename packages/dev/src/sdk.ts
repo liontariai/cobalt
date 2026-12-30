@@ -7,6 +7,7 @@ export const createCombinedSdkEntry = (
     restImportPath: string,
 ): string => `import graphqlSdk from "${graphqlImportPath}";
 import restSdk from "${restImportPath}";
+export * from "${graphqlImportPath}";
 
 type GraphQLSdk = typeof graphqlSdk;
 type RestSdk = typeof restSdk;

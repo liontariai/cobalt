@@ -417,10 +417,13 @@ const serializeResult = (
             responseOpt?.kind === "binary"
                 ? responseOpt.mediaType
                 : "application/octet-stream";
-        const bytes = new Uint8Array(
-            result.buffer,
-            result.byteOffset,
-            result.byteLength,
+        const bytes = new Uint8Array(result.byteLength);
+        bytes.set(
+            new Uint8Array(
+                result.buffer,
+                result.byteOffset,
+                result.byteLength,
+            ),
         );
         return new Response(bytes, {
             status: 200,
