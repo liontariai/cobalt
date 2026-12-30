@@ -43,6 +43,21 @@ export const isGraphQLOperationType = (
 ): operation is GraphQLOperationType =>
     (GRAPHQL_OPERATIONS as readonly string[]).includes(operation);
 
+export type RESTBinaryKind = "File" | "Blob" | "Uint8Array" | "ArrayBuffer";
+export type RESTSpecialType = RESTBinaryKind | "Response" | "void";
+
+export const REST_BINARY_KINDS: readonly RESTBinaryKind[] = [
+    "File",
+    "Blob",
+    "Uint8Array",
+    "ArrayBuffer",
+];
+
+export const isRESTBinaryKind = (
+    kind: RESTSpecialType | undefined,
+): kind is RESTBinaryKind =>
+    kind !== undefined && (REST_BINARY_KINDS as readonly string[]).includes(kind);
+
 export interface OperationMeta {
     file: string;
     operation: OperationType;
@@ -53,6 +68,8 @@ export interface OperationMeta {
     rest?: {
         method: HttpMethod;
         path: string;
+        /** Media type statically inferred from a 2xx `return new Response(..., { headers: { "Content-Type": "..." } })`. */
+        inferredResponseMediaType?: string;
     };
 }
 
@@ -95,6 +112,9 @@ export interface TypeMeta {
 
     tsType?: import("typescript").Type;
     tsTypeName?: string;
+
+    /** Recognized REST-only raw/binary/void host type (`File`, `Blob`, `Uint8Array`, `ArrayBuffer`, `Response`, `void`). */
+    restSpecialType?: RESTSpecialType;
 
     path: string[];
 }

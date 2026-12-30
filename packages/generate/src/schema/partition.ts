@@ -46,7 +46,9 @@ const reachableTypes = (
     }
 
     return allTypes.filter(
-        (type) => seen.has(type) || (type.name ? seenNames.has(type.name) : false),
+        (type) =>
+            !type.restSpecialType &&
+            (seen.has(type) || (type.name ? seenNames.has(type.name) : false)),
     );
 };
 
