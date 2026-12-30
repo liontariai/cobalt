@@ -1199,16 +1199,127 @@ describe("REST", () => {
         expect(voidDelResp?.status).toBe(204);
         expect(await voidDelResp!.text()).toBe("");
 
-        // 7. Generated SDK calls supported by Samarium 0.32.2 (text downloads;
-        // binary response typing/deserialization and raw $body uploads await Samarium SM-2CC5 & SM-90Y1)
+        // 7. Generated SDK round-trips (Samarium 0.33.0: multipart, $body binary/text,
+        // text & binary downloads returning string/ArrayBuffer, and 204 void)
         const sdk = (await import("./tests/.sdks/tests.rest")).default;
         await configureSdk(sdk);
+
+        // Multipart file upload with named fields
+        const uploaded = await sdk.postAttachment({
+            todoId: "todo-7",
+            file: new File(["sdk multipart"], "doc.txt", {
+                type: "text/plain",
+            }),
+            note: "via sdk",
+        })(({ todoId, filename, size, type, text, note }) => ({
+            todoId,
+            filename,
+            size,
+            type,
+            text,
+            note,
+        }));
+        expect(uploaded).toEqual({
+            todoId: "todo-7",
+            filename: "doc.txt",
+            size: 13,
+            type: expect.stringContaining("text/plain"),
+            text: "sdk multipart",
+            note: "via sdk",
+        });
+
+        // Raw binary uploads via $body (Uint8Array + Blob)
+        const importedBytes = await sdk.postImportRaw({
+            $body: new Uint8Array([0x42, 0x01, 0x02]),
+        })(({ byteLength, firstByte }) => ({ byteLength, firstByte }));
+        expect(importedBytes).toEqual({ byteLength: 3, firstByte: 0x42 });
+
+        const importedBlob = await sdk.putImportRaw({
+            $body: new Blob([new Uint8Array([1, 2, 3, 4, 5])]),
+        })(({ byteLength }) => ({ byteLength }));
+        expect(importedBlob).toEqual({ byteLength: 5 });
+
+        // Raw text upload via $body
+        const lineCount = await sdk.postExportCsv({
+            $body: "line1\nline2\n",
+        });
+        expect(lineCount).toBe("lines:2");
+
+        // Text/CSV downloads (no field selection callback)
         expect(await sdk.getExportCsv({ header: "id,name" })).toBe(
             "id,name\n1,Buy milk\n",
         );
         expect(await sdk.getDownloadResponse({ filename: "sdk.csv" })).toBe(
             "id,title\n1,Ship REST\n",
         );
+
+        // Binary downloads returning ArrayBuffer (no field selection callback)
+        const downloadedBytes = await sdk.getDownloadBytes;
+        expect(downloadedBytes).toBeInstanceOf(ArrayBuffer);
+        expect(new Uint8Array(downloadedBytes)).toEqual(
+            new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+        );
+
+        const downloadedAttachment = await sdk.getAttachment({ id: "att-9" });
+        expect(downloadedAttachment).toBeInstanceOf(ArrayBuffer);
+        expect(new TextDecoder().decode(downloadedAttachment)).toBe(
+            "binary:att-9",
+        );
+
+        // 204 No Content void delete
+        const deleted = await sdk.deleteDownloadBytes;
+        expect(deleted).toBeUndefined();
+
+        // Compile-time TypeScript check of generated REST SDK call shapes
+        const { compileSdkFilesInMemory } = await import(
+            "../../packages/dev/src/sdk"
+        );
+        const restSdkSource = fs.readFileSync(
+            path.join(__dirname, "tests/.sdks/tests.rest.rest.ts"),
+            "utf8",
+        );
+        const { diagnostics } = compileSdkFilesInMemory({
+            "sdk.rest.ts": restSdkSource,
+            "consumer.ts": `
+                import sdk from "./sdk.rest";
+
+                async function check(file: File, bytes: Uint8Array) {
+                    const mp = await sdk.postAttachment({ todoId: "1", file, note: "ok" })(
+                        ({ filename, size }) => ({ filename, size }),
+                    );
+                    const _mpName: string = mp.filename;
+                    const _mpSize: number = mp.size;
+
+                    const raw = await sdk.postImportRaw({ $body: bytes })(
+                        ({ byteLength }) => ({ byteLength }),
+                    );
+                    const _rawLen: number = raw.byteLength;
+
+                    const rawFile = await sdk.putImportRaw({ $body: file })(
+                        ({ byteLength }) => ({ byteLength }),
+                    );
+                    const _rawFileLen: number = rawFile.byteLength;
+
+                    const txt: string = await sdk.postExportCsv({ $body: "a\\nb" });
+                    const csv: string = await sdk.getExportCsv({ header: "id,name" });
+                    const bin: ArrayBuffer = await sdk.getDownloadBytes;
+                    const att: ArrayBuffer = await sdk.getAttachment({ id: "1" });
+                    const empty: void = await sdk.deleteDownloadBytes;
+                    return [_mpName, _mpSize, _rawLen, _rawFileLen, txt, csv, bin, att, empty];
+                }
+                export { check };
+            `,
+        });
+        const consumerDiagnostics = diagnostics.filter(
+            (d) => d.file?.fileName === "consumer.ts",
+        );
+        expect(
+            consumerDiagnostics.map((d) =>
+                typeof d.messageText === "string"
+                    ? d.messageText
+                    : d.messageText.messageText,
+            ),
+        ).toEqual([]);
     });
 
     test("runtime auth runs before raw body parsing and ctxFactory receives unconsumed Request", async () => {
