@@ -10,6 +10,12 @@ import {
     queryParamEncoding,
     splitTopLevelUnion,
 } from "../../utils/coerce";
+import {
+    isBinaryType,
+    isResponseType,
+    resolveRESTRequestPlan,
+    resolveRESTResponsePlan,
+} from "../../utils/rest-media";
 import { normalizeTypename, purifyTypename } from "../../utils/typename";
 
 export type OpenAPISchema = {
@@ -297,6 +303,15 @@ export class GeneratorSchemaOpenAPI {
                 ? { ...type.ofType, isList: 0 }
                 : { ...type, isList: 0 };
 
+        if (isBinaryType(inner) || isResponseType(inner)) {
+            return this.emit(
+                { type: "string", format: "binary" },
+                type,
+                inner,
+                listDepth,
+            );
+        }
+
         const primitive = this.primitiveSchema(inner);
         if (this.isBuiltinPrimitive(inner) && primitive) {
             return this.emit(primitive, type, inner, listDepth);
@@ -431,7 +446,12 @@ export class GeneratorSchemaOpenAPI {
     }
 
     private isNamedCustomScalar(type: TypeMeta): boolean {
-        if (!type.name || type.isList || this.isBuiltinPrimitive(type)) {
+        if (
+            !type.name ||
+            type.isList ||
+            type.restSpecialType ||
+            this.isBuiltinPrimitive(type)
+        ) {
             return false;
         }
         if (this.isDateTimeType(type)) return true;
@@ -455,22 +475,67 @@ export class GeneratorSchemaOpenAPI {
             const { method, path } = operation.rest;
             const lowerMethod = method.toLowerCase();
             const isQueryMethod = method === "GET" || method === "DELETE";
+            const reqPlan = resolveRESTRequestPlan(operation);
+            const resPlan = resolveRESTResponsePlan(operation);
+
+            let responses: Record<string, unknown>;
+            if (resPlan.kind === "empty") {
+                responses = {
+                    "204": {
+                        description: "No Content",
+                    },
+                };
+            } else if (resPlan.kind === "response") {
+                const schema =
+                    resPlan.schemaKind === "text"
+                        ? { type: "string" }
+                        : resPlan.schemaKind === "json"
+                          ? UNKNOWN_OBJECT_SCHEMA
+                          : { type: "string", format: "binary" };
+                responses = {
+                    "200": {
+                        description: "Successful response",
+                        content: {
+                            [resPlan.mediaType]: { schema },
+                        },
+                    },
+                };
+            } else if (resPlan.kind === "binary") {
+                responses = {
+                    "200": {
+                        description: "Successful response",
+                        content: {
+                            [resPlan.mediaType]: {
+                                schema: this.nullable(
+                                    { type: "string", format: "binary" },
+                                    !!operation.type.isNullable,
+                                ),
+                            },
+                        },
+                    },
+                };
+            } else {
+                responses = {
+                    "200": {
+                        description: "Successful response",
+                        content: {
+                            [resPlan.mediaType]: {
+                                schema: this.jsonSchema(
+                                    resPlan.payloadType,
+                                    schemas,
+                                ),
+                            },
+                        },
+                    },
+                };
+            }
 
             const operationDoc: Record<string, unknown> = {
                 operationId: this.operationId(operation),
                 ...(operation.description
                     ? { description: operation.description }
                     : {}),
-                responses: {
-                    "200": {
-                        description: "Successful response",
-                        content: {
-                            "application/json": {
-                                schema: this.jsonSchema(operation.type, schemas),
-                            },
-                        },
-                    },
-                },
+                responses,
             };
 
             if (operation.args.length) {
@@ -478,17 +543,44 @@ export class GeneratorSchemaOpenAPI {
                     operationDoc.parameters = operation.args.map((arg) =>
                         this.queryParameter(arg, schemas),
                     );
-                } else {
+                } else if (reqPlan.kind === "json") {
                     operationDoc.requestBody = {
                         required: operation.args.some(
                             (a) => !a.type.isOptional,
                         ),
                         content: {
-                            "application/json": {
+                            [reqPlan.mediaType]: {
                                 schema: this.argsObjectSchema(
                                     operation.args,
                                     schemas,
                                 ),
+                            },
+                        },
+                    };
+                } else if (reqPlan.kind === "multipart") {
+                    operationDoc.requestBody = {
+                        required: operation.args.some(
+                            (a) => !a.type.isOptional,
+                        ),
+                        content: {
+                            "multipart/form-data": {
+                                schema: this.argsObjectSchema(
+                                    operation.args,
+                                    schemas,
+                                ),
+                            },
+                        },
+                    };
+                } else if (
+                    reqPlan.kind === "binary" ||
+                    reqPlan.kind === "text"
+                ) {
+                    const arg = operation.args[0]!;
+                    operationDoc.requestBody = {
+                        required: reqPlan.required,
+                        content: {
+                            [reqPlan.mediaType]: {
+                                schema: this.jsonSchema(arg.type, schemas),
                             },
                         },
                     };

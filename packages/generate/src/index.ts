@@ -8,6 +8,11 @@ import { isRESTOperation, partitionSchemaMeta } from "./schema/partition";
 import type { CodegenOptions, OperationMeta, SchemaMeta, TypeMeta } from "./collector/types";
 import { normalizeTypename } from "./utils/typename";
 import { argCoerceKind, queryParamEncoding } from "./utils/coerce";
+import {
+    assertNoRESTTypesInGraphQL,
+    resolveRESTRequestPlan,
+    resolveRESTResponsePlan,
+} from "./utils/rest-media";
 
 import { parse, Lang } from "@ast-grep/napi";
 export class Generator {
@@ -306,6 +311,7 @@ export class Generator {
 
         const collector = new Collector();
         const schemaMeta = await gatherMetaFromOperationsDir(operationsDir, options, collector);
+        assertNoRESTTypesInGraphQL(schemaMeta.operations);
         const { graphql: gqlMeta, rest: restMeta } = partitionSchemaMeta(schemaMeta);
 
         const typesFiles = this.generateTSTypesFile(gqlMeta);
@@ -463,12 +469,13 @@ export class Generator {
                         const queryMethod =
                             operation.rest!.method === "GET" ||
                             operation.rest!.method === "DELETE";
-                        const argsMeta = operation.args.length
-                            ? `{ ${operation.args
+                        const reqPlan = resolveRESTRequestPlan(operation);
+                        const resPlan = resolveRESTResponsePlan(operation);
+
+                        let argsMeta = "{}";
+                        if (queryMethod && operation.args.length) {
+                            argsMeta = `{ ${operation.args
                                 .map((a) => {
-                                    if (!queryMethod) {
-                                        return `"${a.name}": { index: ${a.index ?? 0}, coerce: "${argCoerceKind(a.type)}" }`;
-                                    }
                                     const encoding = queryParamEncoding(a.type);
                                     if (encoding.kind !== "deepObject") {
                                         return `"${a.name}": { index: ${a.index ?? 0}, coerce: "${encoding.kind}" }`;
@@ -483,9 +490,57 @@ export class Generator {
                                         .join(", ");
                                     return `"${a.name}": { index: ${a.index ?? 0}, coerce: "deepObject", fields: { ${fields} } }`;
                                 })
-                                .join(", ")} }`
-                            : "{}";
-                        return `{ method: "${operation.rest!.method}", path: "${operation.rest!.path}", handler: makeRESTResolverFn(${operation.operation}_${operation.name}, ${argsMeta}, "${operation.rest!.method}") },`;
+                                .join(", ")} }`;
+                        } else if (reqPlan.kind === "multipart") {
+                            argsMeta = `{ ${Object.entries(reqPlan.fields)
+                                .map(([name, field]) => {
+                                    if (field.kind === "binary") {
+                                        const coerce =
+                                            field.binaryKind.toLowerCase();
+                                        return `${JSON.stringify(name)}: { index: ${field.index}, coerce: "${coerce}"${field.isList ? ", isList: true" : ""}${field.required ? ", required: true" : ""} }`;
+                                    }
+                                    return `${JSON.stringify(name)}: { index: ${field.index}, coerce: "${field.coerce}"${field.required ? ", required: true" : ""} }`;
+                                })
+                                .join(", ")} }`;
+                        } else if (reqPlan.kind === "json" && operation.args.length) {
+                            argsMeta = `{ ${operation.args
+                                .map(
+                                    (a) =>
+                                        `"${a.name}": { index: ${a.index ?? 0}, coerce: "${argCoerceKind(a.type)}" }`,
+                                )
+                                .join(", ")} }`;
+                        }
+
+                        const mediaParts: string[] = [];
+                        if (reqPlan.kind === "multipart") {
+                            mediaParts.push(
+                                `request: { kind: "multipart", mediaType: "multipart/form-data" }`,
+                            );
+                        } else if (reqPlan.kind === "binary") {
+                            mediaParts.push(
+                                `request: { kind: "binary", mediaType: ${JSON.stringify(reqPlan.mediaType)}, binaryKind: ${JSON.stringify(reqPlan.binaryKind)}, index: ${reqPlan.index}, required: ${reqPlan.required} }`,
+                            );
+                        } else if (reqPlan.kind === "text") {
+                            mediaParts.push(
+                                `request: { kind: "text", mediaType: ${JSON.stringify(reqPlan.mediaType)}, index: ${reqPlan.index}, required: ${reqPlan.required} }`,
+                            );
+                        }
+
+                        if (resPlan.kind === "binary") {
+                            mediaParts.push(
+                                `response: { kind: "binary", mediaType: ${JSON.stringify(resPlan.mediaType)} }`,
+                            );
+                        } else if (resPlan.kind === "response") {
+                            mediaParts.push(`response: { kind: "response" }`);
+                        } else if (resPlan.kind === "empty") {
+                            mediaParts.push(`response: { kind: "empty" }`);
+                        }
+
+                        const mediaArg = mediaParts.length
+                            ? `, { ${mediaParts.join(", ")} }`
+                            : "";
+
+                        return `{ method: "${operation.rest!.method}", path: "${operation.rest!.path}", handler: makeRESTResolverFn(${operation.operation}_${operation.name}, ${argsMeta}, "${operation.rest!.method}"${mediaArg}) },`;
                     })
                     .join("\n                ")}
             ], ctxFactory);
