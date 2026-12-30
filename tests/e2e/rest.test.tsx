@@ -78,6 +78,12 @@ const assertValidOpenAPI31 = (doc: {
             }
         }
         for (const [key, value] of Object.entries(node)) {
+            if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+                for (const [propName, propSchema] of Object.entries(value)) {
+                    walkSchema(propSchema, `${loc}.properties.${propName}`, seen);
+                }
+                continue;
+            }
             if (typeof value === "object" && value !== null) {
                 walkSchema(value, `${loc}.${key}`, seen);
             }
@@ -885,6 +891,561 @@ describe("REST", () => {
             ).default;
             await configureSdk(restOnlySdk);
             expect(await restOnlySdk.getStatus({ status: "GREEN" })).toBe("GREEN");
+        } finally {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+        }
+    });
+
+    test("collects File, Blob, Uint8Array, ArrayBuffer, Response, and void without leaking into GraphQL or components.schemas", async () => {
+        const { schema, openapi } = await compileRestDir("./tests/rest");
+
+        for (const forbidden of [
+            "File",
+            "Blob",
+            "Uint8Array",
+            "ArrayBuffer",
+            "Response",
+        ]) {
+            expect(schema).not.toContain(`scalar ${forbidden}`);
+            expect(schema).not.toContain(`type ${forbidden}`);
+            expect(schema).not.toContain(`input ${forbidden}`);
+            expect(openapi?.components?.schemas?.[forbidden]).toBeUndefined();
+        }
+
+        const doc = openapi as {
+            openapi: string;
+            info: { title: string; version: string };
+            paths: Record<string, Record<string, any>>;
+            components: { schemas: Record<string, any> };
+        };
+
+        // Multipart upload (inferred from todoId + file + note?)
+        const attachmentPost = doc.paths["/attachment"]?.post;
+        expect(attachmentPost?.operationId).toBe("postAttachment");
+        expect(
+            attachmentPost?.requestBody?.content?.["multipart/form-data"]?.schema,
+        ).toEqual({
+            type: "object",
+            properties: {
+                todoId: { type: "string" },
+                file: { type: "string", format: "binary" },
+                note: { type: "string" },
+            },
+            required: ["todoId", "file"],
+        });
+        expect(
+            attachmentPost?.requestBody?.content?.["application/json"],
+        ).toBeUndefined();
+
+        // Blob download
+        const attachmentGet = doc.paths["/attachment"]?.get;
+        expect(
+            attachmentGet?.responses?.["200"]?.content?.[
+                "application/octet-stream"
+            ]?.schema,
+        ).toEqual({ type: "string", format: "binary" });
+        expect(
+            attachmentGet?.responses?.["200"]?.content?.["application/json"],
+        ).toBeUndefined();
+
+        // Single raw binary upload (Uint8Array POST, ArrayBuffer PUT)
+        const importPost = doc.paths["/importRaw"]?.post;
+        expect(importPost?.requestBody?.required).toBe(true);
+        expect(
+            importPost?.requestBody?.content?.["application/octet-stream"]
+                ?.schema,
+        ).toEqual({ type: "string", format: "binary" });
+        const importPut = doc.paths["/importRaw"]?.put;
+        expect(
+            importPut?.requestBody?.content?.["application/octet-stream"]
+                ?.schema,
+        ).toEqual({ type: "string", format: "binary" });
+
+        // Inferred text/csv download (ignoring 400 text/plain branch) + $body text/plain upload/response
+        const csvGet = doc.paths["/exportCsv"]?.get;
+        expect(
+            csvGet?.responses?.["200"]?.content?.["text/csv"]?.schema,
+        ).toEqual({ type: "string" });
+        const csvPost = doc.paths["/exportCsv"]?.post;
+        expect(
+            csvPost?.requestBody?.content?.["text/plain"]?.schema,
+        ).toEqual({ type: "string" });
+        expect(
+            csvPost?.responses?.["200"]?.content?.["text/plain"]?.schema,
+        ).toEqual({ type: "string" });
+
+        // Response passthrough: literal Content-Type inferred, dynamic Content-Type falls back to octet-stream
+        const respGet = doc.paths["/downloadResponse"]?.get;
+        expect(
+            respGet?.responses?.["200"]?.content?.["text/csv"]?.schema,
+        ).toEqual({ type: "string" });
+        const respPost = doc.paths["/downloadResponse"]?.post;
+        expect(
+            respPost?.requestBody?.content?.["application/json"]?.schema,
+        ).toBeTruthy();
+        expect(
+            respPost?.responses?.["200"]?.content?.["application/octet-stream"]
+                ?.schema,
+        ).toEqual({ type: "string", format: "binary" });
+
+        // Uint8Array download + void 204
+        const bytesGet = doc.paths["/downloadBytes"]?.get;
+        expect(
+            bytesGet?.responses?.["200"]?.content?.["application/octet-stream"]
+                ?.schema,
+        ).toEqual({ type: "string", format: "binary" });
+        const bytesDelete = doc.paths["/downloadBytes"]?.delete;
+        expect(bytesDelete?.responses?.["204"]).toEqual({
+            description: "No Content",
+        });
+        expect(bytesDelete?.responses?.["200"]).toBeUndefined();
+
+        assertValidOpenAPI31(doc);
+    });
+
+    test("handles multipart, octet-stream, text request bodies, mismatched Content-Type, and raw text/binary responses", async () => {
+        const { restApp, configureSdk } = await compileRestDir("./tests/rest");
+
+        // 1. Multipart file upload with named fields
+        const form = new FormData();
+        form.append("todoId", "todo-42");
+        form.append(
+            "file",
+            new File(["hello multipart"], "notes.txt", { type: "text/plain" }),
+        );
+        form.append("note", "from test");
+        const multipartResp = await restApp.fetch(
+            new Request("http://localhost/attachment", {
+                method: "POST",
+                body: form,
+            }),
+        );
+        expect(multipartResp?.status).toBe(200);
+        expect(multipartResp?.headers.get("content-type")).toBe(
+            "application/json",
+        );
+        expect(await multipartResp!.json()).toEqual({
+            todoId: "todo-42",
+            filename: "notes.txt",
+            size: 15,
+            type: expect.stringContaining("text/plain"),
+            text: "hello multipart",
+            note: "from test",
+        });
+
+        // Multipart mismatch (JSON sent to multipart endpoint -> 400)
+        const badMultipartCt = await restApp.fetch(
+            new Request("http://localhost/attachment", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ todoId: "1", file: "not-a-file" }),
+            }),
+        );
+        expect(badMultipartCt?.status).toBe(400);
+
+        // Multipart non-file string sent in file slot -> 400
+        const badFilePart = new FormData();
+        badFilePart.append("todoId", "1");
+        badFilePart.append("file", "just-a-string");
+        const badFilePartResp = await restApp.fetch(
+            new Request("http://localhost/attachment", {
+                method: "POST",
+                body: badFilePart,
+            }),
+        );
+        expect(badFilePartResp?.status).toBe(400);
+
+        // 2. Raw binary upload (Uint8Array POST & ArrayBuffer PUT)
+        const rawBytes = new Uint8Array([0x2a, 0x01, 0x02, 0x03]);
+        const binPostResp = await restApp.fetch(
+            new Request("http://localhost/importRaw", {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: rawBytes,
+            }),
+        );
+        expect(binPostResp?.status).toBe(200);
+        expect(await binPostResp!.json()).toEqual({
+            byteLength: 4,
+            firstByte: 0x2a,
+        });
+
+        const binPutResp = await restApp.fetch(
+            new Request("http://localhost/importRaw", {
+                method: "PUT",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: rawBytes.buffer,
+            }),
+        );
+        expect(binPutResp?.status).toBe(200);
+        expect(await binPutResp!.json()).toEqual({ byteLength: 4 });
+
+        // Mismatched Content-Type on raw binary endpoint -> 400
+        const badBinCt = await restApp.fetch(
+            new Request("http://localhost/importRaw", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ a: 1 }),
+            }),
+        );
+        expect(badBinCt?.status).toBe(400);
+
+        // Mismatched Content-Type on JSON endpoint -> 400
+        const badJsonCt = await restApp.fetch(
+            new Request("http://localhost/echo", {
+                method: "POST",
+                headers: { "Content-Type": "text/plain" },
+                body: "hello",
+            }),
+        );
+        expect(badJsonCt?.status).toBe(400);
+
+        // 3. Text request & text/csv / text/plain responses without JSON wrapping
+        const csvGetResp = await restApp.fetch(
+            new Request("http://localhost/exportCsv?header=id,name"),
+        );
+        expect(csvGetResp?.status).toBe(200);
+        expect(csvGetResp?.headers.get("content-type")).toBe(
+            "text/csv; charset=utf-8",
+        );
+        expect(await csvGetResp!.text()).toBe("id,name\n1,Buy milk\n");
+
+        const textPostResp = await restApp.fetch(
+            new Request("http://localhost/exportCsv", {
+                method: "POST",
+                headers: { "Content-Type": "text/plain; charset=utf-8" },
+                body: "alpha\nbeta\ngamma\n",
+            }),
+        );
+        expect(textPostResp?.status).toBe(200);
+        expect(textPostResp?.headers.get("content-type")).toBe(
+            "text/plain; charset=utf-8",
+        );
+        expect(await textPostResp!.text()).toBe("lines:3");
+
+        // $body: string accepts any text/* media type (e.g. text/csv)
+        const csvPostResp = await restApp.fetch(
+            new Request("http://localhost/exportCsv", {
+                method: "POST",
+                headers: { "Content-Type": "text/csv; charset=utf-8" },
+                body: "id,text\n1,Buy milk\n",
+            }),
+        );
+        expect(csvPostResp?.status).toBe(200);
+        expect(await csvPostResp!.text()).toBe("lines:2");
+
+        // Dynamic Content-Type on Response passthrough preserves runtime header
+        const dynamicResp = await restApp.fetch(
+            new Request("http://localhost/downloadResponse", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mime: "application/pdf" }),
+            }),
+        );
+        expect(dynamicResp?.status).toBe(200);
+        expect(dynamicResp?.headers.get("content-type")).toBe(
+            "application/pdf",
+        );
+        expect(await dynamicResp!.text()).toBe("raw-bytes");
+
+        // Mismatched Content-Type on text endpoint -> 400
+        const badTextCt = await restApp.fetch(
+            new Request("http://localhost/exportCsv", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ body: "x" }),
+            }),
+        );
+        expect(badTextCt?.status).toBe(400);
+
+        // 4. Binary downloads (Blob & Uint8Array) without JSON wrapping
+        const blobResp = await restApp.fetch(
+            new Request("http://localhost/attachment?id=abc"),
+        );
+        expect(blobResp?.status).toBe(200);
+        expect(blobResp?.headers.get("content-type")).toBe(
+            "application/octet-stream",
+        );
+        expect(await blobResp!.text()).toBe("binary:abc");
+
+        const bytesResp = await restApp.fetch(
+            new Request("http://localhost/downloadBytes"),
+        );
+        expect(bytesResp?.status).toBe(200);
+        expect(bytesResp?.headers.get("content-type")).toBe(
+            "application/octet-stream",
+        );
+        expect(new Uint8Array(await bytesResp!.arrayBuffer())).toEqual(
+            new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+        );
+
+        // 5. Response passthrough preserves Content-Disposition & headers
+        const passthroughResp = await restApp.fetch(
+            new Request("http://localhost/downloadResponse?filename=export.csv"),
+        );
+        expect(passthroughResp?.status).toBe(200);
+        expect(passthroughResp?.headers.get("content-type")).toBe(
+            "text/csv; charset=utf-8",
+        );
+        expect(passthroughResp?.headers.get("content-disposition")).toBe(
+            'attachment; filename="export.csv"',
+        );
+        expect(await passthroughResp!.text()).toBe("id,title\n1,Ship REST\n");
+
+        // 6. Void DELETE -> 204 No Content
+        const voidDelResp = await restApp.fetch(
+            new Request("http://localhost/downloadBytes", { method: "DELETE" }),
+        );
+        expect(voidDelResp?.status).toBe(204);
+        expect(await voidDelResp!.text()).toBe("");
+
+        // 7. Generated SDK calls supported by Samarium 0.32.2 (text downloads;
+        // binary response typing/deserialization and raw $body uploads await Samarium SM-2CC5 & SM-90Y1)
+        const sdk = (await import("./tests/.sdks/tests.rest")).default;
+        await configureSdk(sdk);
+        expect(await sdk.getExportCsv({ header: "id,name" })).toBe(
+            "id,name\n1,Buy milk\n",
+        );
+        expect(await sdk.getDownloadResponse({ filename: "sdk.csv" })).toBe(
+            "id,title\n1,Ship REST\n",
+        );
+    });
+
+    test("runtime auth runs before raw body parsing and ctxFactory receives unconsumed Request", async () => {
+        let sawOriginalBodyUsed: boolean | undefined;
+        let handlerInvoked = false;
+
+        const runtimeApp = createRestHandler(
+            [
+                {
+                    method: "POST",
+                    path: "/raw-file",
+                    handler: makeRESTResolverFn(
+                        async (file: File) => {
+                            handlerInvoked = true;
+                            return {
+                                name: file.name,
+                                type: file.type,
+                                text: await file.text(),
+                            };
+                        },
+                        {},
+                        "POST",
+                        {
+                            request: {
+                                kind: "binary",
+                                mediaType: "application/octet-stream",
+                                binaryKind: "File",
+                                index: 0,
+                                required: true,
+                            },
+                        },
+                    ),
+                },
+                {
+                    method: "POST",
+                    path: "/multipart-list",
+                    handler: makeRESTResolverFn(
+                        async (
+                            count: number,
+                            active: boolean,
+                            files: File[],
+                        ) => ({
+                            count,
+                            active,
+                            names: files.map((f) => f.name),
+                        }),
+                        {
+                            count: { index: 0, coerce: "number", required: true },
+                            active: { index: 1, coerce: "boolean", required: true },
+                            files: {
+                                index: 2,
+                                coerce: "file",
+                                isList: true,
+                                required: true,
+                            },
+                        },
+                        "POST",
+                        { request: { kind: "multipart" } },
+                    ),
+                },
+                {
+                    method: "GET",
+                    path: "/typed-blob",
+                    handler: makeRESTResolverFn(
+                        () => new Blob(["%PDF-1.7"], { type: "application/pdf" }),
+                        {},
+                        "GET",
+                        {
+                            response: {
+                                kind: "binary",
+                                mediaType: "application/octet-stream",
+                                explicitMediaType: false,
+                            },
+                        },
+                    ),
+                },
+            ],
+            async (req) => {
+                sawOriginalBodyUsed = req.bodyUsed;
+                return {
+                    headers: req.headers,
+                    __cobalt: {
+                        auth: {
+                            cobalt: {
+                                oauth: {
+                                    verify: async (token: string) =>
+                                        token === "good"
+                                            ? { subject: { id: "u1" } }
+                                            : { err: new Error("Bad token") },
+                                },
+                                sdk: { query: {}, mutation: {} },
+                            },
+                        },
+                    } as any,
+                };
+            },
+        );
+
+        // Auth rejects BEFORE parsing body (even with wrong Content-Type!)
+        const unauthed = await runtimeApp.fetch(
+            new Request("http://localhost/raw-file", {
+                method: "POST",
+                headers: {
+                    Authorization: "Bearer bad",
+                    "Content-Type": "text/plain",
+                },
+                body: "not binary",
+            }),
+        );
+        expect(unauthed?.status).toBe(401);
+        expect(handlerInvoked).toBe(false);
+        expect(sawOriginalBodyUsed).toBe(false);
+
+        // Valid auth + raw File with Content-Disposition filename
+        const authed = await runtimeApp.fetch(
+            new Request("http://localhost/raw-file", {
+                method: "POST",
+                headers: {
+                    Authorization: "Bearer good",
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="report.bin"',
+                },
+                body: new Uint8Array([104, 105]),
+            }),
+        );
+        expect(authed?.status).toBe(200);
+        expect(sawOriginalBodyUsed).toBe(false);
+        expect(await authed!.json()).toEqual({
+            name: "report.bin",
+            type: "application/octet-stream",
+            text: "hi",
+        });
+
+        // Multipart with coerced number, boolean, and File[] list
+        const form = new FormData();
+        form.append("count", "2");
+        form.append("active", "true");
+        form.append("files", new File(["a"], "a.txt"));
+        form.append("files", new File(["b"], "b.txt"));
+        const listResp = await runtimeApp.fetch(
+            new Request("http://localhost/multipart-list", {
+                method: "POST",
+                headers: { Authorization: "Bearer good" },
+                body: form,
+            }),
+        );
+        expect(listResp?.status).toBe(200);
+        expect(await listResp!.json()).toEqual({
+            count: 2,
+            active: true,
+            names: ["a.txt", "b.txt"],
+        });
+
+        // Blob with its own MIME type preserves result.type
+        const pdfResp = await runtimeApp.fetch(
+            new Request("http://localhost/typed-blob", {
+                headers: { Authorization: "Bearer good" },
+            }),
+        );
+        expect(pdfResp?.status).toBe(200);
+        expect(pdfResp?.headers.get("content-type")).toBe("application/pdf");
+        expect(await pdfResp!.text()).toBe("%PDF-1.7");
+    });
+
+    test("rejects File/Blob/Response in GraphQL operations and binary GET query params", async () => {
+        const tmpBase = `/tmp/cobalt-rest-guards-${Date.now()}`;
+        const makeFixture = (name: string, opCode: string) => {
+            const dir = path.join(tmpBase, name);
+            fs.mkdirSync(path.join(dir, "operations"), { recursive: true });
+            fs.writeFileSync(
+                path.join(dir, "tsconfig.json"),
+                JSON.stringify({
+                    compilerOptions: {
+                        strict: true,
+                        target: "ESNext",
+                        module: "ESNext",
+                        moduleResolution: "bundler",
+                    },
+                }),
+            );
+            fs.writeFileSync(
+                path.join(dir, "ctx.ts"),
+                `export default async () => ({});\n`,
+            );
+            fs.writeFileSync(path.join(dir, "operations/op.ts"), opCode);
+            return path.join(dir, "operations");
+        };
+
+        try {
+            const { Generator } = await import("@cobalt27/generate");
+            const gen = new Generator();
+
+            // GraphQL arg using File -> error
+            await expect(
+                gen.generate(
+                    makeFixture(
+                        "gql-file-arg",
+                        `export function Mutation(file: File) { return file.name; }\n`,
+                    ),
+                ),
+            ).rejects.toThrow(/cannot use REST-only type "File"/);
+
+            // GraphQL return using Response -> error
+            await expect(
+                gen.generate(
+                    makeFixture(
+                        "gql-response-ret",
+                        `export function Query(): Response { return new Response("ok"); }\n`,
+                    ),
+                ),
+            ).rejects.toThrow(/cannot return REST-only type "Response"/);
+
+            // REST GET with File query param -> error
+            await expect(
+                gen.generate(
+                    makeFixture(
+                        "rest-get-file",
+                        `export function GET(file: File) { return file.name; }\n`,
+                    ),
+                ),
+            ).rejects.toThrow(/cannot use binary type "File" in query parameter/);
+
+            // Single string param NOT named $body stays JSON object body
+            const jsonSingleString = await gen.generate(
+                makeFixture(
+                    "rest-single-string-json",
+                    `export function POST(name: string) { return { name }; }\n`,
+                ),
+            );
+            expect(
+                (jsonSingleString.openapi?.paths["/op"]?.post as any)
+                    ?.requestBody?.content?.["application/json"]?.schema,
+            ).toEqual({
+                type: "object",
+                properties: { name: { type: "string" } },
+                required: ["name"],
+            });
         } finally {
             fs.rmSync(tmpBase, { recursive: true, force: true });
         }
