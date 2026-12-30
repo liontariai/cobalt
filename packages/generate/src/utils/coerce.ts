@@ -157,7 +157,7 @@ export const argCoerceKind = (type: TypeMeta): ArgCoerce => {
     ) {
         return "number";
     }
-    if (raw === "boolean") return "boolean";
+    if (raw === "boolean" || raw === "true" || raw === "false") return "boolean";
     if (raw === "string") return "string";
 
     const literalLeaf = literalUnionLeafCoerce(

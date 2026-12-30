@@ -10,6 +10,8 @@ export class GeneratorSchemaGQL {
         ["string", "String"],
         ["number", "Float"],
         ["boolean", "Boolean"],
+        ["true", "Boolean"],
+        ["false", "Boolean"],
     ]);
     public ScalarTypeMap: Map<string, string> =
         GeneratorSchemaGQL.ScalarTypeMap;

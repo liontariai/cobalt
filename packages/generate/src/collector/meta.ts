@@ -1160,6 +1160,18 @@ const makeProtocolFriendlyName = (
     return name;
 };
 
+const isBooleanLiteralType = (t: ts.Type): boolean =>
+    (t.flags & ts.TypeFlags.BooleanLiteral) !== 0 ||
+    ("intrinsicName" in t &&
+        (t.intrinsicName === "true" || t.intrinsicName === "false"));
+
+const isBooleanType = (t: ts.Type): boolean =>
+    (t.flags & ts.TypeFlags.Boolean) !== 0 ||
+    isBooleanLiteralType(t) ||
+    (t.isUnion() &&
+        t.types.length > 0 &&
+        t.types.every((m) => isBooleanLiteralType(m)));
+
 const makeIdentifyingTypeName = (
     program: {
         checker: ts.TypeChecker;
@@ -1182,15 +1194,7 @@ const makeIdentifyingTypeName = (
 
     let typeName: string;
     let finalScalarTSType: string | undefined = undefined;
-    if (
-        ("intrinsicName" in tsType && tsType.intrinsicName === "boolean") ||
-        (tsType.isUnion() &&
-            tsType.types.every(
-                (t) =>
-                    "intrinsicName" in t &&
-                    ["false", "true"].includes(t.intrinsicName as string),
-            ))
-    ) {
+    if (isBooleanType(tsType)) {
         typeName = "boolean";
     } else {
         typeName = program.checker.typeToString(
@@ -1270,7 +1274,7 @@ const makeIdentifyingTypeName = (
     const isNonNull = override.isNonNull;
 
     // if the type is a primitive type, we don't need to add any suffixes
-    if (["string", "number", "boolean", "true", "false"].includes(typeName)) {
+    if (["string", "number", "boolean"].includes(typeName)) {
         const finalName = isNonNull ? `${typeName}!` : typeName;
         return {
             typeName: finalName,
@@ -1534,21 +1538,14 @@ export const gatherMetaForType = (
                 collector.addTypeReference(meta.name, path.join("."));
             }
         }
-    } else if (
-        tsType.isUnion() &&
-        !("intrinsicName" in tsType && tsType.intrinsicName === "boolean") &&
-        !tsType.types.every(
-            (t) =>
-                "intrinsicName" in t &&
-                ["false", "true"].includes(t.intrinsicName as string),
-        )
-    ) {
+    } else if (tsType.isUnion() && !isBooleanType(tsType)) {
         meta.isUnion = true;
         meta.isObject = true;
 
         if (
-            tsType.types.some((t) => t.isStringLiteral()) ||
-            tsType.types.some((t) => t.isNumberLiteral())
+            !tsType.types.some(isBooleanLiteralType) &&
+            (tsType.types.some((t) => t.isStringLiteral()) ||
+                tsType.types.some((t) => t.isNumberLiteral()))
         ) {
             meta.isEnum = true;
             let enumValues: {
@@ -1688,8 +1685,13 @@ export const gatherMetaForType = (
             let unionTypeIsList = 0;
             const unionTypes: TypeMeta[] = [];
             let unionTypeNeedsScalar = false;
+            let sawBooleanMember = false;
 
             for (const t of tsType.types) {
+                if (isBooleanLiteralType(t)) {
+                    if (sawBooleanMember) continue;
+                    sawBooleanMember = true;
+                }
                 const unionMeta = gatherMetaForType(
                     [
                         ...path,

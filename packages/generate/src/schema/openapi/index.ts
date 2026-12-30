@@ -41,6 +41,8 @@ export class GeneratorSchemaOpenAPI {
         ["string", "string"],
         ["number", "number"],
         ["boolean", "boolean"],
+        ["true", "boolean"],
+        ["false", "boolean"],
         ["float", "number"],
         ["int", "integer"],
         ["integer", "integer"],
