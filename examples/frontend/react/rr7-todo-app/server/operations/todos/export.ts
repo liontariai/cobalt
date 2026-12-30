@@ -8,7 +8,7 @@ const escapeCsv = (value: string): string => {
 /**
  * Export all todos as a downloadable CSV file via REST.
  */
-export async function GET(): Promise<Response> {
+export async function GET() {
     const { prisma } = $$ctx(this);
     $$auth(this);
 
