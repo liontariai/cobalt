@@ -1596,4 +1596,196 @@ describe("REST", () => {
             fs.rmSync(tmpBase, { recursive: true, force: true });
         }
     });
+
+    test("normalizes true, false, and boolean unions to Boolean without named true/false scalars", async () => {
+        const tmpBase = `/tmp/cobalt-bool-literals-${Date.now()}`;
+        const opsDir = path.join(tmpBase, "operations");
+        fs.mkdirSync(opsDir, { recursive: true });
+
+        try {
+            fs.writeFileSync(
+                path.join(tmpBase, "tsconfig.json"),
+                JSON.stringify({
+                    compilerOptions: {
+                        lib: ["DOM", "ES2022"],
+                        target: "ES2022",
+                        module: "ES2022",
+                        moduleResolution: "bundler",
+                        strict: true,
+                    },
+                }),
+            );
+            fs.writeFileSync(
+                path.join(tmpBase, "ctx.ts"),
+                `export default async () => ({});\n`,
+            );
+            fs.writeFileSync(
+                path.join(opsDir, "flags.ts"),
+                `type BoolFilter = { equals?: boolean; not?: boolean };
+
+export function Query(
+    alwaysTrue: true,
+    alwaysFalse: false,
+    both: true | false,
+    filter?: boolean | BoolFilter,
+    defaultTrue = true,
+    defaultFalse = false,
+) {
+    return {
+        litTrue: true as const,
+        litFalse: false as const,
+        unionVal: both,
+        gotTrue: alwaysTrue,
+        gotFalse: alwaysFalse,
+        defaultTrue,
+        defaultFalse,
+        hasFilter: filter !== undefined,
+    };
+}
+
+export function GET(
+    onlyTrue: true = true,
+    onlyFalse: false = false,
+    either: true | false = true,
+) {
+    return {
+        onlyTrue,
+        onlyFalse,
+        either,
+        constTrue: true as const,
+        constFalse: false as const,
+    };
+}
+`,
+            );
+
+            const sdkOut = path.join(tmpBase, "sdk.ts");
+            const compiled = await initializeAndCompile(
+                {
+                    dir: opsDir,
+                    port: 4000,
+                    pretty: false,
+                    sdkOut,
+                },
+                undefined,
+                true,
+                {
+                    writeResolversOut: async (_p, entrypoint) => {
+                        const out = path.join(tmpBase, "resolvers.ts");
+                        await Bun.write(
+                            out,
+                            entrypoint.replace(
+                                '"@cobalt27/runtime"',
+                                `"${Bun.resolveSync("@cobalt27/runtime", process.cwd())}"`,
+                            ),
+                        );
+                        return out;
+                    },
+                },
+            );
+            await Promise.all([
+                compiled.writeSdkOut(),
+                compiled.writeRestSdkOut(),
+            ]);
+
+            // GraphQL schema: Boolean everywhere, no named true/false scalars or @typedef references
+            expect(compiled.gql).not.toMatch(/\bscalar\s+(true|false)\b/);
+            expect(compiled.gql).not.toMatch(/:\s*(true|false)!?\b/);
+            expect(compiled.gql).not.toMatch(/@typedef\s*\{[^}]*\b(true|false)\b/);
+            expect(compiled.gql).toContain("alwaysTrue: Boolean!");
+            expect(compiled.gql).toContain("alwaysFalse: Boolean!");
+            expect(compiled.gql).toContain("both: Boolean!");
+            expect(compiled.gql).toContain("litTrue: Boolean!");
+            expect(compiled.gql).toContain("litFalse: Boolean!");
+            expect(compiled.gql).toMatch(/@typedef\s*\{boolean\s*\|/);
+
+            // OpenAPI schema: { type: "boolean" } everywhere, no named true/false component schemas
+            const doc = compiled.openapi as any;
+            expect(doc.components?.schemas?.true).toBeUndefined();
+            expect(doc.components?.schemas?.false).toBeUndefined();
+            const getParams = doc.paths["/flags"].get.parameters;
+            for (const name of ["onlyTrue", "onlyFalse", "either"]) {
+                const p = getParams.find((x: any) => x.name === name);
+                expect(p?.schema).toEqual({ type: "boolean" });
+            }
+            assertValidOpenAPI31(doc);
+
+            // Generated SDKs: no invalid `export type true` / `export type false`, and consumer typechecks cleanly
+            expect(compiled.sdkContent).not.toMatch(/export\s+type\s+(true|false)\b/);
+            expect(compiled.restSdkContent).not.toMatch(/export\s+type\s+(true|false)\b/);
+
+            const { compileSdkFilesInMemory } = await import(
+                "../../packages/dev/src/sdk"
+            );
+            const { diagnostics } = compileSdkFilesInMemory({
+                "sdk.graphql.ts": compiled.sdkContent,
+                "sdk.rest.ts": compiled.restSdkContent,
+                "consumer.ts": `
+                    import gqlSdk from "./sdk.graphql";
+                    import restSdk from "./sdk.rest";
+
+                    async function check() {
+                        const q = await gqlSdk.query.flags({
+                            alwaysTrue: true,
+                            alwaysFalse: false,
+                            both: true,
+                            filter: false,
+                        })(({ litTrue, litFalse, defaultTrue, defaultFalse }) => ({
+                            litTrue,
+                            litFalse,
+                            defaultTrue,
+                            defaultFalse,
+                        }));
+                        const _a: boolean = q.litTrue;
+                        const _b: boolean = q.litFalse;
+                        const _c: boolean = q.defaultTrue;
+                        const _d: boolean = q.defaultFalse;
+
+                        const r = await restSdk.getFlags({
+                            onlyTrue: true,
+                            onlyFalse: false,
+                            either: false,
+                        })(({ onlyTrue, onlyFalse, either, constTrue, constFalse }) => ({
+                            onlyTrue,
+                            onlyFalse,
+                            either,
+                            constTrue,
+                            constFalse,
+                        }));
+                        const _e: boolean = r.constTrue;
+                        const _f: boolean = r.constFalse;
+                        return [_a, _b, _c, _d, _e, _f];
+                    }
+                    export { check };
+                `,
+            });
+            const consumerErrors = diagnostics.filter(
+                (d) => d.file?.fileName === "consumer.ts",
+            );
+            expect(
+                consumerErrors.map((d) =>
+                    typeof d.messageText === "string"
+                        ? d.messageText
+                        : d.messageText.messageText,
+                ),
+            ).toEqual([]);
+
+            // Runtime execution preserves actual true/false values and defaults
+            const restApp = require(compiled.resolversPath).createRestApp(
+                async (req: Request) => ({ headers: req.headers }),
+            );
+            const respDefaults = await restApp.fetch(
+                new Request("http://localhost/flags"),
+            );
+            expect(await respDefaults!.json()).toEqual({
+                onlyTrue: true,
+                onlyFalse: false,
+                either: true,
+                constTrue: true,
+                constFalse: false,
+            });
+        } finally {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+        }
+    });
 });
