@@ -16,7 +16,7 @@ import sdk from "sdk";
 
 import "./app.css";
 sdk.init({
-    auth: accessTokenFromCookie,
+    auth: () => accessTokenFromCookie(),
 });
 
 export const loader = makeAuthLoader(
@@ -34,11 +34,7 @@ export const loader = makeAuthLoader(
         // },
         unprotectedPaths: ["/error", "/logout"],
     },
-    (tokens) => {
-        sdk.init({
-            auth: tokens.tokens.access,
-        });
-    },
+    (tokens) => {},
     (error) => {
         return redirect("/error" + "?error=" + error);
     },
