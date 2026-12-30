@@ -16,7 +16,7 @@ import sdk from "sdk";
 
 import "./app.css";
 sdk.init({
-    auth: accessTokenFromCookie,
+    auth: () => accessTokenFromCookie(),
 });
 
 export const loader = makeAuthLoader(
@@ -34,11 +34,7 @@ export const loader = makeAuthLoader(
         // },
         unprotectedPaths: ["/error", "/logout"],
     },
-    (tokens) => {
-        sdk.init({
-            auth: tokens.tokens.access,
-        });
-    },
+    (tokens) => {},
     (error) => {
         return redirect("/error" + "?error=" + error);
     },
@@ -99,7 +95,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
     }
 
     return (
-        <main className="pt-16 p-4 container mx-auto">
+        <main className="pt-16 p-4 container mx-auto text-gray-900 dark:text-gray-100">
             <h1>{message}</h1>
             <p>{details}</p>
             {stack && (

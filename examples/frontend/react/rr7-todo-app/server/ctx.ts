@@ -10,7 +10,12 @@ import { PubSub } from "./util/PubSub";
 const client = new PGlite(process.env.DATABASE_URL!);
 const adapter = new PrismaPGlite(client);
 
-const pubSubTodos = new PubSub<Todo>();
+export type TodoChange = {
+    type: "created" | "updated" | "deleted";
+    todo: Todo;
+};
+
+const pubSubTodos = new PubSub<TodoChange>();
 
 export default async function ctx({ headers }: { headers: Headers }) {
     const prisma = new PrismaClient({ adapter });

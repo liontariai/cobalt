@@ -6,9 +6,10 @@ In Cobalt, operations are the core building blocks of your API. They correspond 
 
 | Type | Purpose | Export | Execution |
 |------|---------|--------|-----------|
-| Query | Read data | `export function Query()` | Immediate |
-| Mutation | Write/modify data | `export function Mutation()` | Immediate |
-| Subscription | Real-time updates | `export async function* Subscription()` | Streaming |
+| Query | Read data (GraphQL) | `export function Query()` | Immediate |
+| Mutation | Write/modify data (GraphQL) | `export function Mutation()` | Immediate |
+| Subscription | Real-time updates (GraphQL) | `export async function* Subscription()` | Streaming |
+| REST | HTTP endpoints, file upload/download, raw bodies | `export function GET/POST/PUT/PATCH/DELETE()` | Immediate |
 
 ## Defining Operations
 
@@ -250,3 +251,4 @@ export async function Query(id: string) {
 - [Queries](/guide/queries) — Deep dive into queries
 - [Mutations](/guide/mutations) — Learn about mutations
 - [Subscriptions](/guide/subscriptions) — Real-time data with subscriptions
+- [REST Operations](/guide/rest) — HTTP endpoints, file uploads, downloads, and raw bodies

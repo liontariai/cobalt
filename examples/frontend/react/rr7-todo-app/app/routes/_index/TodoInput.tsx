@@ -21,14 +21,18 @@ export const TodoInput = ({
     setShowError: (show: boolean) => void;
 }) => {
     const [showSearch, setShowSearch] = useState(false);
+    const inputClassName =
+        "w-full border-2 border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 placeholder:text-gray-400 dark:placeholder:text-gray-500 p-4 rounded-lg text-xl focus:outline-none focus:border-blue-500 dark:focus:border-blue-400 transition duration-300";
     return (
         <div className="mb-6 relative">
             <input
                 type="text"
                 name="text"
                 className={
-                    "w-full border-2 border-gray-300 p-4 rounded-lg text-xl focus:outline-none focus:border-blue-500 transition duration-300" +
-                    (showSearch ? " bg-gray-200 text-gray-500" : "")
+                    inputClassName +
+                    (showSearch
+                        ? " bg-gray-200 text-gray-500 dark:bg-gray-700 dark:text-gray-400"
+                        : "")
                 }
                 disabled={showSearch}
                 required
@@ -55,7 +59,7 @@ export const TodoInput = ({
                         animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0, y: -10 }}
                         transition={{ duration: 0.3 }}
-                        className="absolute left-0 right-0 bottom-full mb-2 bg-white border-2 border-red-500 rounded-lg p-2 text-red-500 text-sm z-10 before:content-[''] before:absolute before:bottom-[-10px] before:left-1/2 before:-translate-x-1/2 before:translate-y-1/2 before:border-8 before:border-transparent before:border-t-red-500"
+                        className="absolute left-0 right-0 bottom-full mb-2 bg-white dark:bg-gray-800 border-2 border-red-500 rounded-lg p-2 text-red-500 dark:text-red-400 text-sm z-10 before:content-[''] before:absolute before:bottom-[-10px] before:left-1/2 before:-translate-x-1/2 before:translate-y-1/2 before:border-8 before:border-transparent before:border-t-red-500"
                     >
                         Please enter a todo item!
                     </motion.div>
@@ -66,7 +70,7 @@ export const TodoInput = ({
                     <input
                         type="text"
                         name="text"
-                        className="w-full mt-4 border-2 border-gray-300 p-4 rounded-lg text-xl focus:outline-none focus:border-blue-500 transition duration-300"
+                        className={inputClassName + " mt-4"}
                         value={searchText}
                         onChange={(e) => setSearchText(e.target.value)}
                         placeholder="Search todos"
@@ -84,7 +88,7 @@ export const TodoInput = ({
                         setShowSearch(!showSearch);
                         setSearchText("");
                     }}
-                    className="w-12 h-12 mt-4 text-blue-500 text-xl font-bold p-4 rounded-lg scale-150"
+                    className="w-12 h-12 mt-4 text-blue-500 dark:text-blue-400 text-xl font-bold p-4 rounded-lg scale-150"
                 >
                     {showSearch ? <XIcon /> : <SearchIcon />}
                 </button>

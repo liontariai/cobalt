@@ -49,6 +49,7 @@ export default defineConfig({
             { text: 'Queries', link: '/guide/queries' },
             { text: 'Mutations', link: '/guide/mutations' },
             { text: 'Subscriptions', link: '/guide/subscriptions' },
+            { text: 'REST Operations', link: '/guide/rest' },
             { text: 'Magic $$-helper-functions', link: '/guide/magic-helpers' },
           ]
         },

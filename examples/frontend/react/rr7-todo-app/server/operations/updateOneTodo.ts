@@ -4,22 +4,15 @@ export async function Mutation(
     where: Omit<Prisma.TodoWhereUniqueInput, "AND" | "OR" | "NOT" | "ownerId">,
     data: Omit<Prisma.TodoUpdateInput, "ownerId">,
 ) {
-    const { prisma } = $$ctx(this);
-    const {
-        token: {
-            subject: {
-                properties: { email },
-            },
-        },
-    } = $$auth(this);
+    const { prisma, pubsub } = $$ctx(this);
+    $$auth(this);
 
     const todo = await prisma.todo.update({
-        where: {
-            ...where,
-            ownerId: email,
-        },
+        where,
         data,
     });
+
+    pubsub.todos.publish("todos", { type: "updated", todo });
 
     return todo;
 }

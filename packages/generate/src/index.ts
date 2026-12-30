@@ -3,8 +3,16 @@ import path from "path";
 
 import { Collector, gatherMetaFromOperationsDir } from "./collector";
 import { GeneratorSchemaGQL } from "./schema/graphql";
+import { GeneratorSchemaOpenAPI, type OpenAPISchema } from "./schema/openapi";
+import { isRESTOperation, partitionSchemaMeta } from "./schema/partition";
 import type { CodegenOptions, OperationMeta, SchemaMeta, TypeMeta } from "./collector/types";
 import { normalizeTypename } from "./utils/typename";
+import { argCoerceKind, queryParamEncoding } from "./utils/coerce";
+import {
+    assertNoRESTTypesInGraphQL,
+    resolveRESTRequestPlan,
+    resolveRESTResponsePlan,
+} from "./utils/rest-media";
 
 import { parse, Lang } from "@ast-grep/napi";
 export class Generator {
@@ -303,13 +311,19 @@ export class Generator {
 
         const collector = new Collector();
         const schemaMeta = await gatherMetaFromOperationsDir(operationsDir, options, collector);
+        assertNoRESTTypesInGraphQL(schemaMeta.operations);
+        const { graphql: gqlMeta, rest: restMeta } = partitionSchemaMeta(schemaMeta);
 
-        const typesFiles = this.generateTSTypesFile(schemaMeta);
-        this.syncUnionOperationResolveTypeFunctions(schemaMeta, {
+        const typesFiles = this.generateTSTypesFile(gqlMeta);
+        this.syncUnionOperationResolveTypeFunctions(gqlMeta, {
             $$typesSymbol: options.$$typesSymbol ?? 'import("$$types")',
         });
 
-        const schema = new GeneratorSchemaGQL(schemaMeta).generateSchema();
+        const schema = new GeneratorSchemaGQL(gqlMeta).generateSchema();
+        const openapi: OpenAPISchema | undefined =
+            restMeta.operations.length > 0
+                ? new GeneratorSchemaOpenAPI(restMeta).generateSchema()
+                : undefined;
 
         const opsImports: string[] = [];
         const extTypesImports: string[] = [];
@@ -318,6 +332,7 @@ export class Generator {
         const queries: Map<string, OperationMeta> = new Map();
         const mutations: Map<string, OperationMeta> = new Map();
         const subscriptions: Map<string, OperationMeta> = new Map();
+        const restOperations: OperationMeta[] = [];
         const extendedTypes: string[] = [];
 
         const unionTypes: { typeName: string; importName: string }[] = [];
@@ -332,11 +347,13 @@ export class Generator {
                 mutations.set(operation.name, operation);
             } else if (operation.operation === "Subscription") {
                 subscriptions.set(operation.name, operation);
+            } else if (isRESTOperation(operation)) {
+                restOperations.push(operation);
             }
         }
 
         const unionOps = new Set<string>();
-        for (const unionOperation of schemaMeta.operations.filter(
+        for (const unionOperation of gqlMeta.operations.filter(
             (o) =>
                 o.type.isUnion &&
                 !o.type.isScalar &&
@@ -358,7 +375,7 @@ export class Generator {
                 importName,
             });
         }
-        for (const unionType of schemaMeta.types.filter(
+        for (const unionType of gqlMeta.types.filter(
             (t) =>
                 t.isUnion &&
                 !t.isScalar &&
@@ -391,7 +408,7 @@ export class Generator {
             }
         }
 
-        for (const extType of schemaMeta.extendedTypes) {
+        for (const extType of gqlMeta.extendedTypes) {
             opsImports.push(
                 `import * as T_${extType.name} from "${path.resolve(typesDir, `${extType.name}.ts`)}";`,
             );
@@ -443,8 +460,110 @@ export class Generator {
             })
             .join("\n");
 
+        const RestApp =
+            restOperations.length > 0
+                ? `export function createRestApp(ctxFactory) {
+            return createRestHandler([
+                ${restOperations
+                    .map((operation) => {
+                        const queryMethod =
+                            operation.rest!.method === "GET" ||
+                            operation.rest!.method === "DELETE";
+                        const reqPlan = resolveRESTRequestPlan(operation);
+                        const resPlan = resolveRESTResponsePlan(operation);
+
+                        let argsMeta = "{}";
+                        if (queryMethod && operation.args.length) {
+                            argsMeta = `{ ${operation.args
+                                .map((a) => {
+                                    const encoding = queryParamEncoding(a.type);
+                                    if (encoding.kind !== "deepObject") {
+                                        return `"${a.name}": { index: ${a.index ?? 0}, coerce: "${encoding.kind}" }`;
+                                    }
+                                    const fields = Object.entries(
+                                        encoding.fields,
+                                    )
+                                        .map(
+                                            ([name, coerce]) =>
+                                                `${JSON.stringify(name)}: "${coerce}"`,
+                                        )
+                                        .join(", ");
+                                    return `"${a.name}": { index: ${a.index ?? 0}, coerce: "deepObject", fields: { ${fields} } }`;
+                                })
+                                .join(", ")} }`;
+                        } else if (reqPlan.kind === "multipart") {
+                            argsMeta = `{ ${Object.entries(reqPlan.fields)
+                                .map(([name, field]) => {
+                                    if (field.kind === "binary") {
+                                        const coerce =
+                                            field.binaryKind.toLowerCase();
+                                        return `${JSON.stringify(name)}: { index: ${field.index}, coerce: "${coerce}"${field.isList ? ", isList: true" : ""}${field.required ? ", required: true" : ""} }`;
+                                    }
+                                    return `${JSON.stringify(name)}: { index: ${field.index}, coerce: "${field.coerce}"${field.required ? ", required: true" : ""} }`;
+                                })
+                                .join(", ")} }`;
+                        } else if (reqPlan.kind === "json" && operation.args.length) {
+                            argsMeta = `{ ${operation.args
+                                .map(
+                                    (a) =>
+                                        `"${a.name}": { index: ${a.index ?? 0}, coerce: "${argCoerceKind(a.type)}" }`,
+                                )
+                                .join(", ")} }`;
+                        }
+
+                        const mediaParts: string[] = [];
+                        if (reqPlan.kind === "multipart") {
+                            mediaParts.push(
+                                `request: { kind: "multipart", mediaType: "multipart/form-data" }`,
+                            );
+                        } else if (reqPlan.kind === "binary") {
+                            mediaParts.push(
+                                `request: { kind: "binary", mediaType: ${JSON.stringify(reqPlan.mediaType)}, binaryKind: ${JSON.stringify(reqPlan.binaryKind)}, index: ${reqPlan.index}, required: ${reqPlan.required} }`,
+                            );
+                        } else if (reqPlan.kind === "text") {
+                            mediaParts.push(
+                                `request: { kind: "text", mediaType: ${JSON.stringify(reqPlan.mediaType)}, index: ${reqPlan.index}, required: ${reqPlan.required} }`,
+                            );
+                        }
+
+                        if (resPlan.kind === "binary") {
+                            mediaParts.push(
+                                `response: { kind: "binary", mediaType: ${JSON.stringify(resPlan.mediaType)} }`,
+                            );
+                        } else if (resPlan.kind === "response") {
+                            mediaParts.push(`response: { kind: "response" }`);
+                        } else if (resPlan.kind === "empty") {
+                            mediaParts.push(`response: { kind: "empty" }`);
+                        }
+
+                        const mediaArg = mediaParts.length
+                            ? `, { ${mediaParts.join(", ")} }`
+                            : "";
+
+                        return `{ method: "${operation.rest!.method}", path: "${operation.rest!.path}", handler: makeRESTResolverFn(${operation.operation}_${operation.name}, ${argsMeta}, "${operation.rest!.method}"${mediaArg}) },`;
+                    })
+                    .join("\n                ")}
+            ], ctxFactory);
+        }`
+                : "";
+
+        const runtimeImports = [
+            queries.size > 0 ||
+                mutations.size > 0 ||
+                subscriptions.size > 0 ||
+                extendedTypes.length > 0
+                ? "makeGraphQLResolverFn, makeGraphQLFieldResolver"
+                : "",
+            restOperations.length > 0
+                ? "createRestHandler, makeRESTResolverFn"
+                : "",
+        ]
+            .filter(Boolean)
+            .join(", ");
+
         const code = [
-            `import { makeGraphQLResolverFn, makeGraphQLFieldResolver } from "@cobalt27/runtime";`,
+            runtimeImports &&
+            `import { ${runtimeImports} } from "@cobalt27/runtime";`,
             ...opsImports,
             ...extTypesImports,
             ...unionTypesImports,
@@ -453,10 +572,18 @@ export class Generator {
             subscriptions.size > 0 && Subscription,
             extendedTypes.length > 0 && ExtendedTypes,
             unionTypes.length > 0 && UnionTypes,
+            RestApp,
         ]
             .filter(Boolean)
             .join("\n");
 
-        return { schema, entrypoint: code, tsTypes: typesFiles };
+        return {
+            gql: schema,
+            openapi,
+            entrypoint: code,
+            tsTypes: typesFiles,
+            hasGraphQL: gqlMeta.operations.length > 0,
+            hasREST: restMeta.operations.length > 0,
+        };
     }
 }

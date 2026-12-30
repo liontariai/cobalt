@@ -2,13 +2,8 @@ import { Prisma } from "../../prisma/generated/client/client";
 
 export async function Mutation(data: Omit<Prisma.TodoCreateInput, "ownerId">) {
     const { prisma, pubsub } = $$ctx(this);
-    const {
-        token: {
-            subject: {
-                properties: { email },
-            },
-        },
-    } = $$auth(this);
+    const { token } = $$auth(this);
+    const email = token?.subject?.properties?.email;
 
     const todo = await prisma.todo.create({
         data: {
@@ -17,7 +12,7 @@ export async function Mutation(data: Omit<Prisma.TodoCreateInput, "ownerId">) {
         },
     });
 
-    pubsub.todos.publish("todos", todo);
+    pubsub.todos.publish("todos", { type: "created", todo });
 
     return todo;
 }

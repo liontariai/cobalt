@@ -35,21 +35,28 @@ export const getOptions = (
     }
 
     const configDir = path.dirname(maybeFile);
+    const rawCompilerOptions = config.compilerOptions ?? {};
+    const { options: converted } = ts.convertCompilerOptionsFromJson(
+        rawCompilerOptions,
+        configDir,
+        maybeFile,
+    );
     // Fold a legacy baseUrl into the mappings, then anchor the compiler API at
     // the tsconfig directory. TypeScript 5.7 still resolves `paths` from baseUrl.
-    const declaredBaseUrl = config.compilerOptions.baseUrl ?? ".";
-    const paths = config.compilerOptions.paths
-        ? normalizeTsconfigPaths(config.compilerOptions.paths, declaredBaseUrl)
+    const declaredBaseUrl = rawCompilerOptions.baseUrl ?? ".";
+    const paths = rawCompilerOptions.paths
+        ? normalizeTsconfigPaths(rawCompilerOptions.paths, declaredBaseUrl)
         : undefined;
 
     return {
         ...config,
         compilerOptions: {
-            ...config.compilerOptions,
+            ...converted,
             ...(paths ? { paths } : {}),
             baseUrl: path.resolve(configDir),
             // needed for correctly detecting null | undefined in types
             strict: true,
+            strictNullChecks: true,
             // we are using 'this' for cobalt runtime helper functions and dont want to define it, so let's mute the ts error
             noImplicitThis: false,
 
@@ -107,46 +114,10 @@ export const createProgram = (
     handleResolveError?: (error: any) => void,
 ) => {
     const _options = getOptions(rootDir);
-    const options = {
-        include: _options.include,
-
+    const options: ts.CompilerOptions = {
         ..._options.compilerOptions,
-
-        target: _options.compilerOptions.target
-            ? ts.ScriptTarget[
-                  _options.compilerOptions
-                      .target as unknown as keyof typeof ts.ScriptTarget
-              ]
-            : undefined,
-
-        module: _options.compilerOptions.module
-            ? ts.ModuleKind[
-                  _options.compilerOptions
-                      .module as unknown as keyof typeof ts.ModuleKind
-              ]
-            : undefined,
-        moduleDetection: _options.compilerOptions.moduleDetection
-            ? ts.ModuleDetectionKind[
-                  _options.compilerOptions
-                      .moduleDetection as unknown as keyof typeof ts.ModuleDetectionKind
-              ]
-            : undefined,
-        moduleResolution: _options.compilerOptions.moduleResolution
-            ? ts.ModuleResolutionKind[
-                  _options.compilerOptions
-                      .moduleResolution as unknown as keyof typeof ts.ModuleResolutionKind
-              ]
-            : undefined,
-
-        jsx: _options.compilerOptions.jsx
-            ? ts.JsxEmit[
-                  _options.compilerOptions
-                      .jsx as unknown as keyof typeof ts.JsxEmit
-              ]
-            : undefined,
-
         strictNullChecks: true,
-    } satisfies ts.CompilerOptions;
+    };
     const compilerHost = ts.createCompilerHost(options);
 
     const typeHelperFiles = new Map<string, ts.SourceFile>();

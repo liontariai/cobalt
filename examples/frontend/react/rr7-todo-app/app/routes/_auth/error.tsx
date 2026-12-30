@@ -29,17 +29,17 @@ export default function AuthErrorPage() {
     }
 
     return (
-        <div className="relative min-h-screen bg-gradient-to-r from-blue-400 to-purple-500 flex items-center justify-center p-4">
-            <div className="text-center bg-white rounded-lg shadow-xl p-8 w-full max-w-2xl">
-                <h1 className="text-2xl font-bold mb-4">
+        <div className="relative min-h-screen bg-gradient-to-r from-blue-400 to-purple-500 dark:from-blue-950 dark:to-purple-950 flex items-center justify-center p-4">
+            <div className="text-center bg-white dark:bg-gray-900 rounded-lg shadow-xl p-8 w-full max-w-2xl">
+                <h1 className="text-2xl font-bold mb-4 text-gray-800 dark:text-gray-100">
                     Authentication Error
                 </h1>
                 {status && (
-                    <div className="text-gray-500 mb-2">
+                    <div className="text-gray-500 dark:text-gray-400 mb-2">
                         <strong>Status:</strong> {status}
                     </div>
                 )}
-                <div className="text-gray-700 mb-4">{message}</div>
+                <div className="text-gray-700 dark:text-gray-300 mb-4">{message}</div>
                 <Link
                     onClick={() => {
                         document.cookie =

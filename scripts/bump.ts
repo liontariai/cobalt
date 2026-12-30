@@ -247,7 +247,7 @@ async function main(): Promise<void> {
         }
 
         pkg.version = newVersion;
-        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 4) + "\n");
         console.log(`  ${pkgPath}: ${currentVersion} -> ${newVersion}`);
         bumpedPaths.push(pkgPath);
 

@@ -9,7 +9,10 @@ import type {
     OperationMeta,
     CodegenOptions,
     OperationType,
+    RESTBinaryKind,
+    RESTSpecialType,
 } from "./types";
+import { HTTP_METHODS, isHttpMethod, isRESTBinaryKind } from "./types";
 export {
     type FieldMeta,
     type SchemaMeta,
@@ -38,8 +41,272 @@ const camelCase = (parts: string[]) => {
         .join("");
 };
 
-const RE_OPERATION_TYPE =
-    /export (async )?function(\*)? (Query|Mutation|Subscription)/g;
+const OPERATION_NAMES = [
+    "Query",
+    "Mutation",
+    "Subscription",
+    ...HTTP_METHODS,
+] as const;
+
+const RE_OPERATION_TYPE = new RegExp(
+    `export\\s+(?:async\\s+)?function(?:\\s*\\*)?\\s+(${OPERATION_NAMES.join("|")})\\b(?=\\s*[<(])`,
+    "g",
+);
+
+const REST_SPECIAL_NAMES = new Set<RESTSpecialType>([
+    "File",
+    "Blob",
+    "Uint8Array",
+    "ArrayBuffer",
+    "Response",
+]);
+
+const BINARY_UNION_PRIORITY: readonly RESTBinaryKind[] = [
+    "File",
+    "Blob",
+    "Uint8Array",
+    "ArrayBuffer",
+];
+
+const isRestOperationPath = (path: string[]): boolean => {
+    const root = path[0] ?? "";
+    return HTTP_METHODS.some((m) => root.startsWith(`${m}::`));
+};
+
+const detectSingleRESTSpecial = (
+    tsType: ts.Type,
+    checker: ts.TypeChecker,
+    includeVoid: boolean,
+): RESTSpecialType | undefined => {
+    if (
+        includeVoid &&
+        (tsType.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0
+    ) {
+        return "void";
+    }
+    const symName = tsType.symbol?.name ?? tsType.aliasSymbol?.name;
+    if (symName && REST_SPECIAL_NAMES.has(symName as RESTSpecialType)) {
+        return symName as RESTSpecialType;
+    }
+    const str = checker.typeToString(tsType);
+    if (str === "Uint8Array" || str.startsWith("Uint8Array<")) {
+        return "Uint8Array";
+    }
+    return undefined;
+};
+
+const detectRESTSpecialType = (
+    tsType: ts.Type,
+    checker: ts.TypeChecker,
+    includeVoid: boolean,
+): { kind: RESTSpecialType; tsTypeName: string } | undefined => {
+    const single = detectSingleRESTSpecial(tsType, checker, includeVoid);
+    if (single) {
+        return { kind: single, tsTypeName: single };
+    }
+    if (tsType.isUnion() && tsType.types.length > 0) {
+        const members = tsType.types.map((t) =>
+            detectSingleRESTSpecial(t, checker, false),
+        );
+        if (members.every((m): m is RESTBinaryKind => isRESTBinaryKind(m))) {
+            const unique = [...new Set(members)];
+            const preferred =
+                BINARY_UNION_PRIORITY.find((k) => unique.includes(k)) ??
+                unique[0]!;
+            return {
+                kind: preferred,
+                tsTypeName: unique.join(" | "),
+            };
+        }
+    }
+    return undefined;
+};
+
+const unwrapExpression = (expr: ts.Expression): ts.Expression => {
+    let current = expr;
+    while (
+        ts.isAsExpression(current) ||
+        ts.isSatisfiesExpression(current) ||
+        ts.isParenthesizedExpression(current) ||
+        ts.isTypeAssertionExpression(current)
+    ) {
+        current = current.expression;
+    }
+    return current;
+};
+
+const readPropertyName = (name: ts.PropertyName): string | undefined => {
+    if (
+        ts.isIdentifier(name) ||
+        ts.isStringLiteral(name) ||
+        ts.isNoSubstitutionTemplateLiteral(name)
+    ) {
+        return name.text;
+    }
+    return undefined;
+};
+
+const readStaticStringLiteral = (expr: ts.Expression): string | undefined => {
+    const unwrapped = unwrapExpression(expr);
+    if (
+        ts.isStringLiteral(unwrapped) ||
+        ts.isNoSubstitutionTemplateLiteral(unwrapped)
+    ) {
+        const value = unwrapped.text.trim();
+        return value || undefined;
+    }
+    return undefined;
+};
+
+const readStaticNumberLiteral = (expr: ts.Expression): number | undefined => {
+    const unwrapped = unwrapExpression(expr);
+    if (ts.isNumericLiteral(unwrapped)) {
+        return Number(unwrapped.text);
+    }
+    return undefined;
+};
+
+const extractContentTypeFromHeadersExpr = (
+    expr: ts.Expression,
+): string | undefined => {
+    const unwrapped = unwrapExpression(expr);
+
+    // `{ "Content-Type": "text/csv; charset=utf-8" }`
+    if (ts.isObjectLiteralExpression(unwrapped)) {
+        for (const prop of unwrapped.properties) {
+            if (!ts.isPropertyAssignment(prop)) continue;
+            const key = readPropertyName(prop.name);
+            if (key?.toLowerCase() === "content-type") {
+                return readStaticStringLiteral(prop.initializer);
+            }
+        }
+        return undefined;
+    }
+
+    // `[["Content-Type", "text/csv"]]`
+    if (ts.isArrayLiteralExpression(unwrapped)) {
+        for (const elem of unwrapped.elements) {
+            const pair = unwrapExpression(elem);
+            if (
+                !ts.isArrayLiteralExpression(pair) ||
+                pair.elements.length < 2
+            ) {
+                continue;
+            }
+            const k = readStaticStringLiteral(pair.elements[0]!);
+            if (k?.toLowerCase() === "content-type") {
+                return readStaticStringLiteral(pair.elements[1]!);
+            }
+        }
+        return undefined;
+    }
+
+    // `new Headers({ "Content-Type": "..." })` or `new Headers([["Content-Type", "..."]])`
+    if (
+        ts.isNewExpression(unwrapped) &&
+        ts.isIdentifier(unwrapped.expression) &&
+        unwrapped.expression.text === "Headers" &&
+        unwrapped.arguments?.length
+    ) {
+        return extractContentTypeFromHeadersExpr(unwrapped.arguments[0]!);
+    }
+
+    return undefined;
+};
+
+const extractContentTypeFromResponseExpr = (
+    expr: ts.Expression,
+): { status: number; mediaType?: string } | undefined => {
+    const unwrapped = unwrapExpression(expr);
+    if (
+        !ts.isNewExpression(unwrapped) ||
+        !ts.isIdentifier(unwrapped.expression) ||
+        unwrapped.expression.text !== "Response"
+    ) {
+        return undefined;
+    }
+    const initArg = unwrapped.arguments?.[1];
+    if (!initArg) {
+        return { status: 200 };
+    }
+    const init = unwrapExpression(initArg);
+    if (!ts.isObjectLiteralExpression(init)) {
+        return { status: 200 };
+    }
+    let status = 200;
+    let rawCt: string | undefined;
+    for (const prop of init.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = readPropertyName(prop.name);
+        if (key === "status") {
+            const parsed = readStaticNumberLiteral(prop.initializer);
+            if (parsed !== undefined) status = parsed;
+        } else if (key === "headers") {
+            rawCt = extractContentTypeFromHeadersExpr(prop.initializer);
+        }
+    }
+    const mediaType = rawCt
+        ? rawCt.split(";")[0]!.trim().toLowerCase()
+        : undefined;
+    return { status, mediaType: mediaType || undefined };
+};
+
+/**
+ * Inspect an exported REST verb function for 2xx `return new Response(...)`
+ * statements with a literal `Content-Type` header so OpenAPI can publish the
+ * exact media type without needing a separate `__rest` export.
+ */
+const inferResponseContentType = (
+    sourceFile: ts.SourceFile,
+    operationType: OperationType,
+): string | undefined => {
+    if (!isHttpMethod(operationType)) return undefined;
+
+    let fnBody: ts.Block | undefined;
+    for (const stmt of sourceFile.statements) {
+        if (
+            ts.isFunctionDeclaration(stmt) &&
+            stmt.name?.text === operationType &&
+            stmt.modifiers?.some(
+                (m) => m.kind === ts.SyntaxKind.ExportKeyword,
+            ) &&
+            stmt.body
+        ) {
+            fnBody = stmt.body;
+            break;
+        }
+    }
+    if (!fnBody) return undefined;
+
+    const mediaTypes = new Set<string>();
+    const visit = (node: ts.Node) => {
+        // Do not descend into nested functions / arrows
+        if (
+            ts.isFunctionDeclaration(node) ||
+            ts.isFunctionExpression(node) ||
+            ts.isArrowFunction(node) ||
+            ts.isMethodDeclaration(node)
+        ) {
+            return;
+        }
+        if (ts.isReturnStatement(node) && node.expression) {
+            const info = extractContentTypeFromResponseExpr(node.expression);
+            if (
+                info &&
+                info.status >= 200 &&
+                info.status < 300 &&
+                info.mediaType
+            ) {
+                mediaTypes.add(info.mediaType);
+            }
+            return;
+        }
+        ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(fnBody, visit);
+
+    return mediaTypes.size === 1 ? [...mediaTypes][0] : undefined;
+};
 
 const makeHelperTypes = (
     filename: string,
@@ -50,6 +317,25 @@ const makeHelperTypes = (
     const fileIsType = typesDir && filename.startsWith(typesDir);
 
     if (fileIsOperation) {
+        const opsEntries = OPERATION_NAMES.map(
+            (n) =>
+                `${n}: Extract<exportedKeys, "${n}"> extends "${n}" ? typeof F["${n}"] : never;`,
+        ).join("\n            ");
+        const opAliases = OPERATION_NAMES.map(
+            (n) =>
+                `type ${n}Op = Ops["${n}"];
+        type ${n}Args = Parameters<${n}Op>;
+        type ${n}Ret = Awaited<ReturnType<${n}Op>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<${n}Op>>;`,
+        ).join("\n        ");
+        const resolverTypes = OPERATION_NAMES.map(
+            (n) =>
+                `type ${n}RESOLVER = {
+            args: ${n}Args;
+            return: ${n}Ret;
+            __typename: __typename;
+        };`,
+        ).join("\n        ");
+
         return `
         /// <reference types="@cobalt27/runtime" />
         import type * as F from "${filename.replace(
@@ -59,40 +345,16 @@ const makeHelperTypes = (
         
         type exportedKeys = keyof typeof F;
         type Ops = {
-            Query: Extract<exportedKeys, "Query"> extends "Query" ? typeof F["Query"] : never;
-            Mutation: Extract<exportedKeys, "Mutation"> extends "Mutation" ? typeof F["Mutation"] : never;
-            Subscription: Extract<exportedKeys, "Subscription"> extends "Subscription" ? typeof F["Subscription"] : never;
+            ${opsEntries}
         }
 
-        type QueryOp = Ops["Query"];
-        type QueryArgs = Parameters<QueryOp>;
-        type QueryRet = Awaited<ReturnType<QueryOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<QueryOp>>;
-        type MutationOp = Ops["Mutation"];
-        type MutationArgs = Parameters<MutationOp>;
-        type MutationRet = Awaited<ReturnType<MutationOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<MutationOp>>;
-        type SubscriptionOp = Ops["Subscription"];
-        type SubscriptionArgs = Parameters<SubscriptionOp>;
-        type SubscriptionRet = Awaited<ReturnType<SubscriptionOp>> extends AsyncGenerator<infer T, any, any> ? T : Awaited<ReturnType<SubscriptionOp>>;
+        ${opAliases}
 
         type __typename = Extract<exportedKeys, "__typename"> extends "__typename"
             ? typeof F.__typename
             : never;
 
-        type QueryRESOLVER = {
-            args: QueryArgs;
-            return: QueryRet;
-            __typename: __typename;
-        };
-        type MutationRESOLVER = {
-            args: MutationArgs;
-            return: MutationRet;
-            __typename: __typename;
-        };
-        type SubscriptionRESOLVER = {
-            args: SubscriptionArgs;
-            return: SubscriptionRet;
-            __typename: __typename;
-        };
+        ${resolverTypes}
         `;
     } else if (fileIsType) {
         return `
@@ -131,7 +393,6 @@ export const gatherMetaFromOperationsDir = async (
     options: CodegenOptions,
     collector: Collector,
 ): Promise<SchemaMeta> => {
-
     operationsDir = path.resolve(operationsDir);
     const serverDir = path.resolve(operationsDir, "..");
     const typesDir = path.join(serverDir, "types");
@@ -163,7 +424,7 @@ export const gatherMetaFromOperationsDir = async (
     if (fs_module.existsSync(typesDir)) {
         try {
             files.push(...typeFiles.scanSync());
-        } catch (e) { }
+        } catch (e) {}
     }
 
     const notResolvableModules: {
@@ -212,8 +473,16 @@ export const gatherMetaFromOperationsDir = async (
         },
     );
 
-    return await gatherMetaFromFiles(files, operationsDir, typesDir, options, collector, program, notResolvableModules);
-}
+    return await gatherMetaFromFiles(
+        files,
+        operationsDir,
+        typesDir,
+        options,
+        collector,
+        program,
+        notResolvableModules,
+    );
+};
 
 export const gatherMetaFromFiles = async (
     files: string[],
@@ -226,9 +495,17 @@ export const gatherMetaFromFiles = async (
         moduleName: string;
         fromPath?: string;
     }[],
-    fs?: { readFileSync: ((path: string, encoding?: string) => string) | typeof fs_module.readFileSync; existsSync: (path: string) => boolean | typeof fs_module.existsSync }
+    fs?: {
+        readFileSync:
+            | ((path: string, encoding?: string) => string)
+            | typeof fs_module.readFileSync;
+        existsSync: (path: string) => boolean | typeof fs_module.existsSync;
+    },
 ): Promise<SchemaMeta> => {
-    fs = fs ?? { readFileSync: fs_module.readFileSync, existsSync: fs_module.existsSync };
+    fs = fs ?? {
+        readFileSync: fs_module.readFileSync,
+        existsSync: fs_module.existsSync,
+    };
 
     const serverDir = path.resolve(operationsDir, "..");
 
@@ -262,7 +539,8 @@ export const gatherMetaFromFiles = async (
                     }
                 } else if (message.includes("No such built-in module:")) {
                     const [_, __, moduleName]: string[] =
-                        message.match(/(.*?)No such built-in module: (.*)$/) ?? [];
+                        message.match(/(.*?)No such built-in module: (.*)$/) ??
+                        [];
 
                     if (moduleName && !moduleName.includes("node:")) {
                         notResolvableModules.push({
@@ -273,7 +551,7 @@ export const gatherMetaFromFiles = async (
                     console.error(error);
                 }
             },
-        )
+        );
     }
     const checker = program.getTypeChecker();
 
@@ -305,14 +583,14 @@ export const gatherMetaFromFiles = async (
         )
             ? "operation"
             : file.startsWith(typesDir)
-                ? "type"
-                : "unknown";
+              ? "type"
+              : "unknown";
 
         if (fileType === "unknown") continue;
         if (fileType === "operation") {
             const operationTypes = new Set(
                 [...content.matchAll(RE_OPERATION_TYPE)].map(
-                    (m) => m[3] as OperationType,
+                    (m) => m[1] as OperationType,
                 ),
             );
 
@@ -374,7 +652,9 @@ export const gatherMetaFromFiles = async (
                 collector.addType(resolverMeta);
 
                 const args = resolverMeta.fields.find((f) => f.name === "args");
-                const ret = resolverMeta.fields.find((f) => f.name === "return");
+                const ret = resolverMeta.fields.find(
+                    (f) => f.name === "return",
+                );
 
                 if (!args || !ret) {
                     corruptedResolvers.push({
@@ -424,13 +704,24 @@ export const gatherMetaFromFiles = async (
                     }
                 }
 
+                const pathSegments = [
+                    ...namespacingArray,
+                    filename === "index.ts"
+                        ? ""
+                        : filename.replace(/\.ts$/, ""),
+                ].filter(Boolean);
+
+                const inferredResponseMediaType = isHttpMethod(operationType)
+                    ? inferResponseContentType(
+                          originalSourceFile,
+                          operationType,
+                      )
+                    : undefined;
+
                 meta.operations.push({
                     file: file,
                     operation: operationType,
-                    name: camelCase([
-                        ...namespacingArray,
-                        filename === "index.ts" ? "" : filename,
-                    ]).replaceAll(".ts", ""),
+                    name: camelCase(pathSegments),
                     description: checker
                         .getSymbolsInScope(
                             originalSourceFile!.endOfFileToken,
@@ -442,6 +733,15 @@ export const gatherMetaFromFiles = async (
                         .join(""),
                     args: args?.type.fields ?? [],
                     type: ret.type,
+                    rest: isHttpMethod(operationType)
+                        ? {
+                              method: operationType,
+                              path: `/${pathSegments.join("/")}`,
+                              ...(inferredResponseMediaType
+                                  ? { inferredResponseMediaType }
+                                  : {}),
+                          }
+                        : undefined,
                 });
 
                 if (options.onFileCollected) {
@@ -539,14 +839,14 @@ export const gatherMetaFromFiles = async (
         const friendlyNameWithoutListBrackets = nameIsWithoutListBrackets
             ? name
             : makeProtocolFriendlyName(
-                isList ? name.slice(isList, -isList) : name,
-                collectRenamedTypes,
-            );
+                  isList ? name.slice(isList, -isList) : name,
+                  collectRenamedTypes,
+              );
         return `${Array(isList)
             .fill("[")
             .join("")}${friendlyNameWithoutListBrackets}${Array(isList)
-                .fill("]")
-                .join("")}`;
+            .fill("]")
+            .join("")}`;
     };
 
     for (const [typeName, references] of collector.typeReferences.entries()) {
@@ -559,13 +859,13 @@ export const gatherMetaFromFiles = async (
                     .map((t) =>
                         t.tsType!.aliasSymbol
                             ? `${makeProtocolFriendlyName(
-                                t.name,
-                                collectRenamedTypes,
-                                ["[", "]"],
-                            ).replaceAll(
-                                /\[|\]/g,
-                                "",
-                            )}${Array(t.isList).fill("[]").join("")}`
+                                  t.name,
+                                  collectRenamedTypes,
+                                  ["[", "]"],
+                              ).replaceAll(
+                                  /\[|\]/g,
+                                  "",
+                              )}${Array(t.isList).fill("[]").join("")}`
                             : t.tsTypeName,
                     )
                     .join(" | ");
@@ -576,9 +876,9 @@ export const gatherMetaFromFiles = async (
             } else {
                 type.scalarTSType = type.tsType!.aliasSymbol
                     ? makeProtocolFriendlyName(
-                        type.tsTypeName!,
-                        collectRenamedTypes,
-                    )
+                          type.tsTypeName!,
+                          collectRenamedTypes,
+                      )
                     : type.tsTypeName;
             }
         }
@@ -685,16 +985,21 @@ export const gatherMetaFromFiles = async (
     // ======= post-processing =======
 
     if (notResolvableModules.length > 0) {
-        const uniqueNotResolvableModules = notResolvableModules.reduce((acc, m) => {
-            acc[m.moduleName] = m;
-            return acc;
-        }, {} as Record<string, { moduleName: string; fromPath?: string }>);
+        const uniqueNotResolvableModules = notResolvableModules.reduce(
+            (acc, m) => {
+                acc[m.moduleName] = m;
+                return acc;
+            },
+            {} as Record<string, { moduleName: string; fromPath?: string }>,
+        );
 
         const yellow = "\x1b[33m";
         const reset = "\x1b[0m";
         console.warn(`${yellow}--------------------------------${reset}`);
 
-        for (const [moduleName, m] of Object.entries(uniqueNotResolvableModules)) {
+        for (const [moduleName, m] of Object.entries(
+            uniqueNotResolvableModules,
+        )) {
             console.warn(
                 `${yellow}Could not resolve the following module: ${moduleName} from '${m.fromPath?.includes("node_modules") ? m.fromPath.split("node_modules/").pop() : m.fromPath?.replace(path.resolve(serverDir, ".."), "")}'`,
             );
@@ -706,16 +1011,21 @@ export const gatherMetaFromFiles = async (
     }
 
     if (corruptedResolvers.length > 0) {
-        const corruptedResolversNames = corruptedResolvers.reduce((acc, r) => {
-            acc[r.resolverName] = r;
-            return acc;
-        }, {} as Record<string, { resolverName: string; error: string }>);
+        const corruptedResolversNames = corruptedResolvers.reduce(
+            (acc, r) => {
+                acc[r.resolverName] = r;
+                return acc;
+            },
+            {} as Record<string, { resolverName: string; error: string }>,
+        );
 
         const yellow = "\x1b[33m";
         const reset = "\x1b[0m";
         console.warn(`${yellow}--------------------------------${reset}`);
 
-        for (const [resolverName, r] of Object.entries(corruptedResolversNames)) {
+        for (const [resolverName, r] of Object.entries(
+            corruptedResolversNames,
+        )) {
             console.warn(
                 `${yellow}Corrupted resolver: ${resolverName} - ${r.error}`,
             );
@@ -724,19 +1034,20 @@ export const gatherMetaFromFiles = async (
         console.warn(`${yellow}--------------------------------${reset}`);
     }
     if (corruptedTypes.length > 0) {
-        const corruptedTypesNames = corruptedTypes.reduce((acc, t) => {
-            acc[t.typeName] = t;
-            return acc;
-        }, {} as Record<string, { typeName: string; error: string }>);
+        const corruptedTypesNames = corruptedTypes.reduce(
+            (acc, t) => {
+                acc[t.typeName] = t;
+                return acc;
+            },
+            {} as Record<string, { typeName: string; error: string }>,
+        );
 
         const red = "\x1b[31m";
         const reset = "\x1b[0m";
         console.warn(`${red}--------------------------------${reset}`);
 
         for (const [typeName, t] of Object.entries(corruptedTypesNames)) {
-            console.warn(
-                `${red}Corrupted type: ${typeName} - ${t.error}`,
-            );
+            console.warn(`${red}Corrupted type: ${typeName} - ${t.error}`);
         }
 
         console.warn(`${red}--------------------------------${reset}`);
@@ -1035,20 +1346,23 @@ export const gatherMetaForType = (
         // so we can get the valueDeclaration from the symbol of the NodeObject in declarations[0]
         (symbol?.declarations?.[0] as unknown as ts.Type)?.symbol
             ?.valueDeclaration;
+    const callerMarkedOptional = tsTypeAndSymbol.overrideIsNonNull === false;
     let overrideIsNonNull = tsTypeAndSymbol.overrideIsNonNull ?? undefined;
+    let sawNull = (_tsType.flags & ts.TypeFlags.Null) !== 0;
+    let sawUndefined =
+        (_tsType.flags & ts.TypeFlags.Undefined) !== 0 || callerMarkedOptional;
     if (_tsType.isUnion()) {
-        const hasUndefinedOrNullUnion = _tsType.types.some((t, i, arr) => {
-            const isNullOrUndefined =
-                (t.flags & ts.TypeFlags.Null) !== 0 ||
-                (t.flags & ts.TypeFlags.Undefined) !== 0;
-            if (isNullOrUndefined) {
-                overrideIsNonNull = false;
-                return false;
-            }
-            return true;
-        });
+        let hasNonNullMember = false;
+        for (const t of _tsType.types) {
+            const isNull = (t.flags & ts.TypeFlags.Null) !== 0;
+            const isUndefined = (t.flags & ts.TypeFlags.Undefined) !== 0;
+            if (isNull) sawNull = true;
+            if (isUndefined) sawUndefined = true;
+            if (!isNull && !isUndefined) hasNonNullMember = true;
+            if (isNull || isUndefined) overrideIsNonNull = false;
+        }
 
-        if (hasUndefinedOrNullUnion) {
+        if (hasNonNullMember && (sawNull || sawUndefined)) {
             tsType = _tsType.getNonNullableType();
         }
     }
@@ -1061,7 +1375,11 @@ export const gatherMetaForType = (
         declaration.questionToken
     ) {
         overrideIsNonNull = false;
+        sawUndefined = true;
         removeUndefinedFromTypeNameBcItComesFromOptional = true;
+    }
+    if (symbol && (symbol.flags & ts.SymbolFlags.Optional) !== 0) {
+        sawUndefined = true;
     }
 
     let meta: TypeMeta = {
@@ -1069,9 +1387,9 @@ export const gatherMetaForType = (
 
         description: symbol
             ? symbol
-                .getDocumentationComment(program.checker)
-                .map((part) => part.text)
-                .join("")
+                  .getDocumentationComment(program.checker)
+                  .map((part) => part.text)
+                  .join("")
             : undefined,
 
         isObject: false,
@@ -1087,6 +1405,8 @@ export const gatherMetaForType = (
             (!((tsType.flags & ts.TypeFlags.Undefined) !== 0) &&
                 !((tsType.flags & ts.TypeFlags.Null) !== 0)) ??
             (symbol ? !((symbol.flags & ts.SymbolFlags.Optional) !== 0) : true),
+        isOptional: sawUndefined,
+        isNullable: sawNull,
 
         isScalar: false,
         scalarTSType: undefined,
@@ -1107,6 +1427,23 @@ export const gatherMetaForType = (
         tsTypeName: "",
         path,
     };
+
+    const specialType = detectRESTSpecialType(
+        tsType,
+        program.checker,
+        isRestOperationPath(path),
+    );
+    if (specialType) {
+        meta.isScalar = true;
+        meta.isInput = false;
+        meta.restSpecialType = specialType.kind;
+        meta.tsTypeName = specialType.tsTypeName;
+        meta.scalarTSType = specialType.tsTypeName;
+        meta.scalarTSTypeIsFinal = true;
+        meta.name = meta.isNonNull ? `${specialType.kind}!` : specialType.kind;
+        meta.ofType = meta;
+        return meta;
+    }
 
     const { identifyingTypeName, typeName, finalScalarTSType } =
         makeIdentifyingTypeName(
@@ -1131,9 +1468,21 @@ export const gatherMetaForType = (
 
     collector.addTypeReference(identifyingTypeName, path.join("."));
 
-    // Handle already processed types
+    // Handle already processed types. Flags are per use: `string | null` and
+    // `string?` share a name but must not share nullability.
     if (collector.hasType(identifyingTypeName)) {
-        return collector.getType(identifyingTypeName);
+        const existing = collector.getType(identifyingTypeName);
+        if (
+            existing.isOptional === meta.isOptional &&
+            existing.isNullable === meta.isNullable
+        ) {
+            return existing;
+        }
+        return {
+            ...existing,
+            isOptional: meta.isOptional,
+            isNullable: meta.isNullable,
+        };
     } else {
         meta.name = identifyingTypeName;
         collector.addType(meta);
@@ -1166,18 +1515,24 @@ export const gatherMetaForType = (
                 collectOuterTypeMetadata,
             );
             const depth = (meta.isList += arraymeta?.isList ?? 0);
+            const listIsOptional = meta.isOptional;
+            const listIsNullable = meta.isNullable;
             const newmeta = {
                 ...arraymeta,
                 isList: depth,
                 name: `${Array(depth).fill("[").join("")}${arraymeta.name.replaceAll("[", "").replaceAll("]", "")}${Array(depth).fill("]").join("")}`,
                 tsTypeName: `${arraymeta.tsTypeName?.replaceAll("[]", "")}${Array(depth).fill("[]").join("")}`,
+                isOptional: listIsOptional,
+                isNullable: listIsNullable,
             };
             newmeta.ofType = {
                 ...arraymeta,
             };
             meta = newmeta;
 
-            collector.addTypeReference(meta.name, path.join("."));
+            if (!arraymeta.restSpecialType) {
+                collector.addTypeReference(meta.name, path.join("."));
+            }
         }
     } else if (
         tsType.isUnion() &&
@@ -1239,13 +1594,13 @@ export const gatherMetaForType = (
                             _t.isStringLiteral()
                                 ? `"${_t.value}"`
                                 : _t.isNumberLiteral()
-                                    ? _t.value
-                                    : () => {
+                                  ? _t.value
+                                  : () => {
                                         const unionMeta = gatherMetaForType(
                                             [
                                                 ...path,
                                                 t.aliasSymbol?.escapedName ??
-                                                t.symbol?.name,
+                                                    t.symbol?.name,
                                             ].join("."),
                                             { type: t, symbol: t.symbol },
                                             program,
@@ -1254,7 +1609,7 @@ export const gatherMetaForType = (
                                             [
                                                 ...path,
                                                 t.aliasSymbol?.escapedName ??
-                                                t.symbol?.name,
+                                                    t.symbol?.name,
                                             ].filter(Boolean) as string[],
                                             meta,
                                             collectOuterTypeMetadata,
@@ -1382,7 +1737,7 @@ export const gatherMetaForType = (
                 const singleTypeNameArr = [
                     ...path,
                     tsType.types[0].aliasSymbol?.escapedName ??
-                    tsType.types[0].symbol?.name,
+                        tsType.types[0].symbol?.name,
                 ];
                 collector.removeTypeReference(
                     identifyingTypeName,
@@ -1478,11 +1833,18 @@ export const gatherMetaForType = (
                     !!tupleTypeTarget.labeledElementDeclarations?.[i]
                         ?.questionToken;
 
-                if (isOptional && tupleMeta.isNonNull) {
+                if (isOptional) {
                     tupleMeta = {
                         ...tupleMeta,
-                        name: tupleMeta.name.slice(0, -1),
-                        isNonNull: false,
+                        isOptional: true,
+                        ...(tupleMeta.isNonNull
+                            ? {
+                                  name: tupleMeta.name.endsWith("!")
+                                      ? tupleMeta.name.slice(0, -1)
+                                      : tupleMeta.name,
+                                  isNonNull: false,
+                              }
+                            : {}),
                     };
                 }
 
@@ -1513,7 +1875,7 @@ export const gatherMetaForType = (
                     tsType,
                     undefined,
                     ts.TypeFormatFlags.InTypeAlias |
-                    ts.TypeFormatFlags.NoTruncation,
+                        ts.TypeFormatFlags.NoTruncation,
                 ),
                 `${path.length === 1 ? path.join(".") : name}.`,
             ),
@@ -1595,8 +1957,8 @@ export const gatherMetaForType = (
                             type: returnType,
                             symbol: sig.declaration
                                 ? program.checker.getSymbolAtLocation(
-                                    sig.declaration,
-                                )
+                                      sig.declaration,
+                                  )
                                 : undefined,
                         },
                         program,
